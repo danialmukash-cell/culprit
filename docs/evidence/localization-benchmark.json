@@ -1,0 +1,53 @@
+[
+  {
+    "case": "column-order",
+    "expected": "9d2332d82f8f248cf14fa804db3228042e841b5f",
+    "culprit": {
+      "commit": "9d2332d82f8f248cf14fa804db3228042e841b5f",
+      "correct": true,
+      "status": "completed",
+      "experiments": 5,
+      "seconds": 3.633
+    },
+    "git_bisect": {
+      "commit": "9d2332d82f8f248cf14fa804db3228042e841b5f",
+      "correct": true,
+      "experiments": 5,
+      "seconds": 4.726
+    }
+  },
+  {
+    "case": "threshold",
+    "expected": "3be580551e91115d4ce306e1a67861f8c864d00e",
+    "culprit": {
+      "commit": "3be580551e91115d4ce306e1a67861f8c864d00e",
+      "correct": true,
+      "status": "completed",
+      "experiments": 5,
+      "seconds": 3.421
+    },
+    "git_bisect": {
+      "commit": "3be580551e91115d4ce306e1a67861f8c864d00e",
+      "correct": true,
+      "experiments": 5,
+      "seconds": 4.486
+    }
+  },
+  {
+    "case": "polarity",
+    "expected": "2f739c7d2deb8b115289bc8324fe807fa1cf1d34",
+    "culprit": {
+      "commit": "2f739c7d2deb8b115289bc8324fe807fa1cf1d34",
+      "correct": true,
+      "status": "completed",
+      "experiments": 5,
+      "seconds": 3.468
+    },
+    "git_bisect": {
+      "commit": "2f739c7d2deb8b115289bc8324fe807fa1cf1d34",
+      "correct": true,
+      "experiments": 5,
+      "seconds": 4.665
+    }
+  }
+]
