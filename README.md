@@ -208,6 +208,20 @@ correct bisection, no fix, `success: false`).
 entrypoint and deployment (no test imports `culprit.agentcore_app`), GitHub/Slack adapters against live endpoints,
 the scheduled GitHub Actions example. The build environment
 could not reach any AWS endpoint ([`docs/evidence/aws-access-attempt.md`](docs/evidence/aws-access-attempt.md)).
+### Localization benchmark
+
+The offline investigator and Git bisection each located **3 of 3** injected regressions.
+Each used five accuracy measurements per history, including calibration at both endpoints.
+The three nine-commit histories change feature order, decision threshold, or score polarity
+in a deterministic linear classifier. Commit subjects are neutral. The answer key stays
+outside the repository under investigation. The investigator and its policy are unchanged.
+
+Run `python scripts/benchmark_localization.py benchmark-run` from an installed checkout.
+Use a new output directory for each run. The [recorded results](docs/evidence/localization-benchmark.json)
+include commit IDs, model-evaluation counts and elapsed seconds. Timings are one local run per case
+and include tool orchestration. This measures localization with the scripted policy. Evaluating an
+LLM-generated diagnosis or repair requires a separate model run.
+
 [`docs/validation.md`](docs/validation.md) has the full list and a results log to fill in from `evaluation.json`.
 
 ## How Strands is used
