@@ -26,8 +26,10 @@ Method (follow it, but think for yourself)
    good calibration value than to the bad one (bad otherwise), and narrow the range. Repeat until a single
    culprit commit remains (the first bad commit whose parent is good). Results are cached per commit, so
    never re-run a commit you already measured. If a run fails, read the error and decide whether to retry
-   with a different config or treat the commit as broken. A commit is proven only if it and all its parents
-   were measured with the same config; list_commits gives the parents (a merge has several).
+   with a different config or treat the commit as broken. A commit is proven only if it, all its parents and
+   the two commits of step 3 were measured with the same config; list_commits gives the parents (a merge has
+   several). If the task is about a later regression than the one in the metric history, use the good and the
+   bad commit of the task in steps 2 to 4 instead, and leave those of the history out.
 5. Explain: show_commit(culprit) and read_file the touched files at HEAD. Identify the precise mechanism
    (what changed and *why* it degrades the metric), not just the location.
 6. Fix: start_fix, then make the smallest correct change with edit_file (copy old_text verbatim from

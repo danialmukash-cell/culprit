@@ -1000,11 +1000,63 @@ def test_an_older_drop_of_the_history_does_not_hide_the_one_that_was_found(tools
     tools.run_experiment(broken)
     assert tools.open_pull_request("fix", "body")["mode"] == "local"
     report = settle(tools, broken)
-    assert (report.culprit_commit, report.confidence) == (broken[:7], "high")
+    assert (report.culprit_commit, report.confidence) == (broken[:7], "medium")
     assert (report.baseline_value, report.regressed_value, report.recovered_value) == (0.75, 0.6, 0.75)
     assert "0.95" in report.not_proven[0] and accepted[:7] in report.not_proven[0]
     tools.ctx.record.report = report
     assert "(metric history)" not in render_report_markdown(tools.ctx.record)
+
+
+def test_a_later_drop_is_not_compared_with_nightly_values_of_another_config(tools: InvestigationTools):
+    """The history says 0.95 -> 0.55 with the full config. With the fast one, both drops are 0.1."""
+    repo = tools.ctx.repo
+    good, accepted = commit_value(repo, 0.8, "good"), commit_value(repo, 0.7, "accepted")
+    record_history(repo, **{good: 0.95, accepted: 0.55})
+    before = commit_value(repo, 0.7, "innocent")
+    broken = commit_value(repo, 0.6, "breaks it")
+    tools.get_metric_history()
+    for ref in (before, broken):
+        tools.run_experiment(ref)
+    tools.run_experiment(start_fix(tools, 0.7))
+    tools.notify("#ml", "done")
+    pull_request = tools.open_pull_request("fix", "body")
+    assert pull_request["mode"] == "local"
+    assert settle(tools, broken).culprit_commit == broken[:7]
+    # Whoever approves or reads it learns that the drop of the history is another one.
+    for text in (
+        tools.ctx.record.notifications[-1]["message"],
+        Path(pull_request["path"]).read_text("utf-8"),
+    ):
+        assert "0.95 → 0.55" in text and accepted[:7] in text
+
+
+def test_code_after_the_first_bad_run_shows_how_far_the_metric_fell_too(tools: InvestigationTools):
+    """The user may give HEAD as the bad end, and the model has no reason to measure one more commit."""
+    repo = tools.ctx.repo
+    good = commit_value(repo, 0.8, "good")
+    broken = commit_value(repo, 0.6, "breaks it")
+    bad = commit_value(repo, 0.6, "innocent")
+    commit_value(repo, 0.6, "docs")
+    record_history(repo, **{good: 0.95, bad: 0.55})
+    tools.get_metric_history()
+    for ref in (good, "HEAD", broken):
+        tools.run_experiment(ref)
+    report = settle(tools, broken)
+    assert (report.culprit_commit, report.not_proven) == (broken[:7], [])
+
+
+def test_code_that_was_repaired_since_does_not_show_how_far_the_metric_fell(tools: InvestigationTools):
+    repo = tools.ctx.repo
+    good = commit_value(repo, 0.9, "good")
+    small = commit_value(repo, 0.86, "a tenth of the drop")
+    bad = commit_value(repo, 0.5, "the real one")
+    commit_value(repo, 0.9, "repaired by somebody")
+    record_history(repo, **{good: 0.9, bad: 0.5})
+    tools.get_metric_history()
+    for ref in (good, "HEAD", small):
+        tools.run_experiment(ref)
+    report = settle(tools, small)
+    assert report.culprit_commit is None and bad[:7] in report.not_proven[0]
 
 
 def test_a_small_drop_after_the_history_does_not_replace_the_one_in_it(tools: InvestigationTools):

@@ -155,30 +155,43 @@ def _in_window(ctx: InvestigationContext, window: RecordedRegression | None, sha
 def _window(ctx: InvestigationContext) -> RecordedRegression | None:
     """The regression of the history, unless the run is about a later one.
 
-    The nightly runs may have ended before the commits that the user asks about. That counts only if a later
-    commit was measured to make the metric worse, at least half as much as in the history, and if none of those
-    that the history points to was.
+    The nightly runs may have ended before the commits that the user asks about. The run is about a later drop
+    if it measured one, and neither the drop of the history itself nor a commit that may have caused that.
+    Whoever reads the result is told: see _earlier_drop.
     """
     window = ctx.record.regression
     bad = _sha(ctx, window.first_bad_commit) if window else None
     if bad is None:
         return window
     dropped = _dropped(ctx)
-    if any(_in_window(ctx, window, sha) for sha in dropped):
+    if _saw_drop(ctx, window) or any(_in_window(ctx, window, sha) for sha in dropped):
         return window
-    for sha in dropped:
-        for config in _configs(ctx) if _range(ctx, bad, sha) else []:
-            ends = [
-                recorded if measured is None else measured
-                for measured, recorded in (
-                    (_measured(ctx, window.last_good_commit, config), window.baseline_value),
-                    (_measured(ctx, window.first_bad_commit, config), window.regressed_value),
-                )
-            ]
-            drop = _drop(ctx, sha, config)
-            if drop and _is_large(drop, *(math.nan if value is None else value for value in ends)):
-                return None
-    return window
+    return None if any(_range(ctx, bad, sha) for sha in dropped) else window
+
+
+def _saw_drop(ctx: InvestigationContext, window: RecordedRegression) -> bool:
+    """Did the run measure both commits of the history, and the drop between them?"""
+    for config in _configs(ctx):
+        good, bad = (
+            _measured(ctx, ref, config) for ref in (window.last_good_commit, window.first_bad_commit)
+        )
+        if good is not None and bad is not None and _worse(ctx, good, bad):
+            return True
+    return False
+
+
+def _earlier_drop(ctx: InvestigationContext) -> str | None:
+    """What to tell the people who read about another drop than the one that the metric history shows."""
+    history = ctx.record.regression
+    if history is None or _window(ctx) is not None:
+        return None
+    before, after = (
+        "NaN" if value is None else value for value in (history.baseline_value, history.regressed_value)
+    )
+    return (
+        f"The metric history shows an earlier drop, {before} → {after} between {_ends(history)}. This run is "
+        "about a later one."
+    )
 
 
 def _later(ctx: InvestigationContext, sha: str) -> list[str]:
@@ -208,21 +221,34 @@ def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
 def _small_part(ctx: InvestigationContext, sha: str) -> str | None:
     """Most of the drop lies, or may lie, before or after this commit: naming it could hide the real cause."""
     window, later = _window(ctx), _later(ctx, sha)
-    ends = [window.last_good_commit, window.first_bad_commit] if window else []
+    first_bad = _sha(ctx, window.first_bad_commit) if window else None
+    if first_bad:
+        later = [first_bad, *(commit for commit in _commits(ctx) if _range(ctx, first_bad, commit))]
     not_known, large = None, False
     for config in _configs(ctx):
         if not (drop := _drop(ctx, sha, config)):
             continue
-        if missing := next((ref for ref in ends if _not_tried(ctx, ref, config)), None):
+        good = _measured(ctx, window.last_good_commit, config) if window else None
+        good = drop[0] if good is None or math.isnan(good) else good
+        # Where the first bad commit was not measured, later code that is still bad tells as much.
+        values = [
+            value
+            for commit in later
+            if (value := _measured(ctx, commit, config)) is not None
+            and (first_bad in (None, commit) or _worse(ctx, good, value))
+        ]
+        missing = None
+        if window and _not_tried(ctx, window.last_good_commit, config):
+            missing = window.last_good_commit
+        elif window and not values and _not_tried(ctx, window.first_bad_commit, config):
+            missing = window.first_bad_commit
+        if missing:
             not_known = (
                 f"the metric history shows its drop between {_ends(window)}, and `{missing[:7]}` was not measured "
                 f"with config `{config}`, so nobody knows how much of that drop it explains"
             )
             continue
-        good = _measured(ctx, window.last_good_commit, config) if window else None
-        good = drop[0] if good is None or math.isnan(good) else good
-        values = (_measured(ctx, commit, config) for commit in later)
-        bad = next((value for value in values if value is not None), drop[1])
+        bad = values[0] if values else drop[1]
         if not _is_large(drop, good, bad):
             return (
                 f"it explains only {_shown(drop[0])} → {_shown(drop[1])} of the drop from {_shown(good)} to "
@@ -365,12 +391,17 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
 
     window = _window(ctx)
     good_ref = window.last_good_commit[:12] if window else "<a commit where the metric was fine>"
-    other_drop = (
-        f" The metric history shows its drop between {_ends(window)}. If this run is about a later one, at "
-        "least half as large, measure the commit that caused it and its parent."
-        if window
-        else ""
-    )
+    if window is None:
+        other_drop = ""
+    elif _saw_drop(ctx, window):
+        other_drop = (
+            f" This run measured the drop between {_ends(window)} itself, so the fix is judged by that."
+        )
+    else:
+        other_drop = (
+            f" But if this run is about a later drop than the one between {_ends(window)} that the metric "
+            "history shows, measure the commit that caused it and its parent instead."
+        )
     accepted, missing = None, None
     for run in runs:
         config = run.config
@@ -498,7 +529,8 @@ def _changed_files(ctx: InvestigationContext) -> list[str]:
 
 def measured_lines(ctx: InvestigationContext) -> list[str]:
     """The facts behind a pull request, for the person who decides on it."""
-    metric, lines, base = ctx.project.metric, [], ctx.record.base_sha
+    metric, base = ctx.project.metric, ctx.record.base_sha
+    lines = [earlier] if (earlier := _earlier_drop(ctx)) else []
     files = _changed_files(ctx)
     runs = _final_runs(ctx) if files else []
 
@@ -586,17 +618,14 @@ def _name_commit(ctx: InvestigationContext, suggested: str | None) -> tuple[str 
 
 def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentReport:
     """Replace every claim of the model that the run recorded, and mark what the measurements do not show."""
-    window, metric, history = _window(ctx), ctx.project.metric, ctx.record.regression
+    window, metric, earlier = _window(ctx), ctx.project.metric, _earlier_drop(ctx)
 
     sha, doubt = _name_commit(ctx, draft.culprit_commit)
     not_proven = [doubt] if doubt else []
     if sha is None and (same := _same_at_both_ends(ctx)):
         not_proven.append(same)
-    if history and window is None:
-        not_proven.append(
-            f"The metric history shows an earlier drop, {history.baseline_value} → {history.regressed_value} "
-            f"between {_ends(history)}. This run is about a later one."
-        )
+    if earlier:
+        not_proven.append(earlier)
     subject = _subject(ctx, sha) if sha else None
     before, after = (_first_drop(ctx, sha) if sha else None) or (None, None)
 
@@ -610,6 +639,7 @@ def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentR
         if recovered and recovered.good is not None and _worse(ctx, recovered.good, recovered.value):
             not_proven.append(f"The recovery is partial: `{metric}` is {recovered.value} {recovered}.")
 
+    sure = draft.confidence == "high"
     cause = f" caused by {sha[:7]}: {subject}" if sha else ": no commit is singled out"
     # "tests/test_x.py::test_order" is a test in tests/test_x.py
     guard = str(PurePosixPath((draft.guard_test or "").split("::")[0].replace("\\", "/")))
@@ -629,7 +659,7 @@ def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentR
             "files_changed": files,
             "guard_test": guard if guard in files and TEST_FILE.search(guard) else None,
             "pull_request": (opened_pull_request(ctx) or {}).get("url"),
-            "confidence": "low" if doubt else draft.confidence,
+            "confidence": "low" if doubt else "medium" if earlier and sure else draft.confidence,
             "not_proven": not_proven,
         }
     )
