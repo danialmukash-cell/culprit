@@ -41,7 +41,8 @@ services:
       # (anthropic/openai also need their pip extra — see docs/self-hosting.md.)
       - CULPRIT_MODEL_PROVIDER=${CULPRIT_MODEL_PROVIDER:-scripted}
       - CULPRIT_MODEL_ID=${CULPRIT_MODEL_ID:-}
-      - CULPRIT_MODEL_TEMPERATURE=${CULPRIT_MODEL_TEMPERATURE:-0.2}
+      # Empty = 0.2 for bedrock and openai, not sent to anthropic; "none" = never sent.
+      - CULPRIT_MODEL_TEMPERATURE=${CULPRIT_MODEL_TEMPERATURE:-}
       - CULPRIT_MODEL_MAX_TOKENS=${CULPRIT_MODEL_MAX_TOKENS:-4096}
 
       # --- security (read docs/self-hosting.md#security) ----------------------------------
@@ -49,6 +50,9 @@ services:
       # (/api/demo/init, /api/runs, /api/runs/{id}/respond). It does NOT protect any GET
       # endpoint — the run list, SSE stream, reports, PR bodies and traces stay public.
       - CULPRIT_API_TOKEN=${CULPRIT_API_TOKEN:-}
+      # CULPRIT_ALLOWED_HOSTS: without a token, the dashboard only answers to localhost. List the other
+      # names or addresses it is opened by (comma-separated, no port): your proxy's name, a LAN address.
+      - CULPRIT_ALLOWED_HOSTS=${CULPRIT_ALLOWED_HOSTS:-}
       # CULPRIT_DEMO_ONLY=true restricts POST /api/runs to the two bundled demo repositories.
       # Without it, anyone who can POST /api/runs can make Culprit execute the
       # `experiment_command` of any repo path/URL they name — i.e. arbitrary shell commands.
@@ -95,9 +99,9 @@ services:
 
     restart: unless-stopped
 
-    # Exactly one Culprit process may use a runs directory at a time: a second RunManager on the
-    # same /data marks every in-flight run as failed at startup. Do not `--scale` this service,
-    # and do not run `culprit` CLI commands in the container while an investigation is running.
+    # Exactly one server may use a runs directory: at startup it marks every in-flight run on the same
+    # /data as failed. Do not `--scale` this service, and do not restart it while a run started with
+    # the `culprit` CLI in the container is executing.
 
 volumes:
   culprit-data:

@@ -45,7 +45,7 @@ class ApprovalHook(HookProvider):
 
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
         name = event.tool_use["name"]
-        if name not in self.guarded_tools:
+        if name not in self.guarded_tools or event.cancel_tool:  # another hook has refused the call already
             return
         tool_input = event.tool_use.get("input", {})
         if self.auto_approve:

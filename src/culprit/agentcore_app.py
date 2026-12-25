@@ -25,6 +25,7 @@ Inspect::
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -39,22 +40,29 @@ log = logging.getLogger("culprit.agentcore")
 
 app = BedrockAgentCoreApp()
 _manager: RunManager | None = None
+_manager_lock = threading.Lock()
+_demo_lock = threading.Lock()  # a second request must not delete a half-built repository
 
 
 def manager() -> RunManager:
     global _manager
-    if _manager is None:
-        _manager = RunManager(get_settings())
-    return _manager
+    with _manager_lock:
+        if _manager is None:
+            created = RunManager(get_settings())
+            created.recover_stale_runs()
+            _manager = created
+        return _manager
 
 
 def ensure_demo_repo() -> Path:
     """Materialize the bundled demo repository next to the runs directory (idempotent)."""
-    dest = Path(get_settings().runs_dir).parent / "demo" / "churn-model"
-    if not (dest / ".git").exists():
-        from culprit.demo.generator import generate
+    from culprit.demo.builder import is_built
+    from culprit.demo.generator import generate
 
-        generate(dest, force=True, quiet=True)
+    dest = Path(get_settings().runs_dir).parent / "demo" / "churn-model"
+    with _demo_lock:
+        if not is_built(dest):
+            generate(dest, force=True, quiet=True)
     return dest
 
 
@@ -74,6 +82,7 @@ def invoke(payload: dict[str, Any]) -> Iterator[dict[str, Any]] | dict[str, Any]
         return {"run": _record(payload["run_id"])}
 
     if action == "investigate":
+        mgr.preflight()  # also part of start(), but by then a run that can never start would exist
         repo = payload.get("repo") or "demo"
         if repo == "demo":
             repo = str(ensure_demo_repo())
@@ -83,7 +92,10 @@ def invoke(payload: dict[str, Any]) -> Iterator[dict[str, Any]] | dict[str, Any]
         run_id = payload["run_id"]
         response: Any = payload.get("answer")
         if response is None:
-            response = {"decision": payload.get("decision", "approve"), "comment": payload.get("comment", "")}
+            decision = payload.get("decision")
+            if decision not in ("approve", "reject"):  # never guess: approving opens a pull request
+                return {"error": "respond needs a decision ('approve' or 'reject') or an answer"}
+            response = {"decision": decision, "comment": payload.get("comment", "")}
         record = mgr.get(run_id)
         mgr.respond(run_id, response, background=True)
     else:

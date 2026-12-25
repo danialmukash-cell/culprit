@@ -28,6 +28,10 @@ def make_model(settings: Settings, metric: str = "f1") -> Model:
     matching Strands extras and API keys; ``scripted`` is the deterministic offline model.
     """
     provider = settings.model_provider
+    temperature = settings.model_temperature
+    if provider == "anthropic" and not settings.model_temperature_explicit:
+        temperature = None  # current models and API versions reject the parameter: send it only on request
+    sampling: dict[str, Any] = {} if temperature is None else {"temperature": temperature}
     if provider == "scripted":
         return ScriptedModel(GoldenPathPolicy(metric=metric))
     if provider == "bedrock":
@@ -35,8 +39,8 @@ def make_model(settings: Settings, metric: str = "f1") -> Model:
 
         kwargs: dict[str, Any] = {
             "model_id": settings.model_id or DEFAULT_BEDROCK_MODEL_ID,
-            "temperature": settings.model_temperature,
             "max_tokens": settings.model_max_tokens,
+            **sampling,
         }
         if settings.aws_region:
             kwargs["region_name"] = settings.aws_region
@@ -45,16 +49,14 @@ def make_model(settings: Settings, metric: str = "f1") -> Model:
         from strands.models.anthropic import AnthropicModel
 
         return AnthropicModel(
-            model_id=settings.model_id or "claude-sonnet-4-5",
+            model_id=settings.model_id or "claude-sonnet-4-6",
             max_tokens=settings.model_max_tokens,
-            params={"temperature": settings.model_temperature},
+            params=sampling,
         )
     if provider == "openai":
         from strands.models.openai import OpenAIModel
 
-        return OpenAIModel(
-            model_id=settings.model_id or "gpt-4.1", params={"temperature": settings.model_temperature}
-        )
+        return OpenAIModel(model_id=settings.model_id or "gpt-4.1", params=sampling)
     raise ValueError(
         f"unknown CULPRIT_MODEL_PROVIDER '{provider}' (expected bedrock, anthropic, openai or scripted)"
     )

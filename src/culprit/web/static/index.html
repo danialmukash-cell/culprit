@@ -559,7 +559,8 @@
     const decided = S.decided;
     st.detect = S.regression ? 'done' : (record && record.status === 'queued' ? 'idle' : 'active');
     if (S.regression) st.prove = culprit ? 'done' : (S.candidates ? 'active' : 'idle');
-    if (culprit) st.fix = (fixState() === 'fixed') ? 'done' : (S.fixBranch ? 'active' : 'idle');
+    const fix = fixState();
+    if (culprit) st.fix = fix === 'fixed' || (fix === 'measured' && !runIsLive()) ? 'done' : (S.fixBranch ? 'active' : 'idle');
     if (awaiting) st.approve = 'wait';
     else if (decided || S.pr || S.report) st.approve = 'done';
     if (S.pr && S.pr.url) st.ship = (S.report || (record && record.status === 'completed')) ? 'done' : 'active';
@@ -588,11 +589,13 @@
   }
 
   // ---------------------------------------------------------------- verdict logic
+  const isFix = (e) => !!S.fixBranch && e.ref === S.fixBranch || String(e.sha || '').includes('+wip');
+  // The fix branch starts at a commit, but its experiments say nothing about that commit.
+  const experimentsOn = (commit, status) => S.experiments.filter(e => e.status === status && !isFix(e)
+    && e.sha && commit.startsWith(String(e.sha).slice(0, 12)));
   function calibration() {
     if (!S.regression) return null;
-    const isFix = (e) => (S.fixBranch && e.ref === S.fixBranch) || String(e.sha || '').includes('+wip');
-    const at = (commit) => S.experiments.filter(e => e.status === 'ok' && !isFix(e) && typeof e.value === 'number'
-      && String(e.sha || '').slice(0, 12) && commit.startsWith(String(e.sha || '').slice(0, 12))).slice(-1)[0];
+    const at = (commit) => experimentsOn(commit, 'ok').filter(e => typeof e.value === 'number').slice(-1)[0];
     const g = at(S.regression.last_good_commit), b = at(S.regression.first_bad_commit);
     return g && b ? { good: g.value, bad: b.value } : null;
   }
@@ -608,14 +611,12 @@
     // A run that died between experiment_start and experiment leaves a key behind; a stopped run
     // must never render a live spinner.
     if (runIsLive() && Object.keys(S.testing).some(k => sha.startsWith(k))) return 'testing';
-    const ex = S.experiments.filter(e => e.status === 'ok' && !String(e.sha || '').includes('+wip')
-      && !(S.fixBranch && e.ref === S.fixBranch) && sha.startsWith(String(e.sha || '').slice(0, 12))).slice(-1)[0];
-    if (!ex) return 'untested';
+    const ex = experimentsOn(sha, 'ok').slice(-1)[0];
+    if (!ex) return experimentsOn(sha, 'failed').length ? 'failed' : 'untested';
     return verdictFor(ex.value) || 'measured';
   }
   function measuredAt(sha) {
-    const ex = S.experiments.filter(e => e.status === 'ok' && !(S.fixBranch && e.ref === S.fixBranch)
-      && sha.startsWith(String(e.sha || '').slice(0, 12))).slice(-1)[0];
+    const ex = experimentsOn(sha, 'ok').slice(-1)[0];
     return ex ? ex.value : null;
   }
   function boardCulprit() {
@@ -626,7 +627,19 @@
   }
   const culpritSha = () => (S.report ? S.report.culprit_commit : boardCulprit());
   function fixExperiment() { return S.experiments.filter(e => S.fixBranch && e.ref === S.fixBranch && e.status === 'ok').slice(-1)[0]; }
-  function fixState() { const e = fixExperiment(); if (!e) return 'untested'; return verdictFor(e.value) === 'good' ? 'fixed' : 'bad'; }
+  function fixState() { const e = fixExperiment(); return e ? experimentState(e) : 'untested'; }
+  function experimentState(e) {
+    if (e.status !== 'ok') return 'failed';
+    const verdict = verdictFor(e.value);
+    if (!isFix(e)) return verdict || 'measured';
+    if (verdict) return verdict === 'good' ? 'fixed' : 'bad';
+    // The experiment on the bad commit gives no number when the metric became NaN. Then the fix is judged
+    // like a nightly run: it must not be a regression from the good commit.
+    const reg = S.regression, good = reg && measuredAt(reg.last_good_commit);
+    if (typeof good !== 'number' || typeof e.value !== 'number' || typeof S.threshold !== 'number'
+      || !experimentsOn(reg.first_bad_commit, 'failed').length) return 'measured';
+    return (S.higherIsBetter ? good - e.value : e.value - good) < S.threshold ? 'fixed' : 'bad';
+  }
 
   // ---------------------------------------------------------------- answer card
   function renderAnswer() {
@@ -704,7 +717,8 @@
     const svg = $('spark');
     if (!S.metrics || !S.metrics.length || !record) { svg.innerHTML = ''; $('sparkCap').textContent = ''; return; }
     const metric = record.metric;
-    const runs = S.metrics.filter(r => r.status === 'success' && r.metrics[metric] != null);
+    const nights = S.metrics.filter(r => r.status === 'success' && metric in r.metrics);
+    const runs = nights.filter(r => r.metrics[metric] != null);
     if (!runs.length) { svg.innerHTML = ''; $('sparkCap').textContent = ''; return; }
     // Render at true pixel size so nothing is stretched (no preserveAspectRatio tricks).
     const W = Math.max(240, Math.round(svg.clientWidth || svg.parentNode.clientWidth || 300));
@@ -716,8 +730,10 @@
     if (fx) vals.push(fx.value);
     let lo = Math.min(...vals), hi = Math.max(...vals);
     const pad = Math.max((hi - lo) * 0.35, 0.02); lo -= pad; hi += pad;
+    // The metric became NaN: there is no point to draw, but the night must not look like a healthy one.
+    const lost = nights[nights.length - 1] !== runs[n - 1] ? 1 : 0;
     // The fix is drawn as one extra step past the last nightly, so the shape reads drop -> recovery.
-    const slots = n + (fx ? 1 : 0);
+    const slots = n + lost + (fx ? 1 : 0);
     const x = (i) => L + (slots > 1 ? i * (W - L - R) / (slots - 1) : (W - L - R) / 2);
     const y = (v) => T + (hi - v) * (H - T - B) / (hi - lo);
     const badFrom = S.regression
@@ -734,20 +750,21 @@
     }).join('');
     const last = runs[n - 1].metrics[metric];
     // Only two labels: the drop, and the recovery. Anything more turns a 1-second read into a chart.
-    let labels = `<text class="lbl" x="${x(n - 1).toFixed(1)}" y="${(y(last) + 17).toFixed(1)}" text-anchor="${
-      fx ? 'middle' : 'end'}" style="fill:var(--bad)">${fmt(last)}</text>`;
+    let labels = `<text class="lbl" x="${x(n - 1 + lost).toFixed(1)}" y="${(lost ? H - B : y(last) + 17).toFixed(1)}" text-anchor="${
+      fx ? 'middle' : 'end'}" style="fill:var(--${lost || badFrom >= 0 ? 'bad' : 'muted'})">${lost ? 'n/a' : fmt(last)}</text>`;
     let fixMark = '';
     if (fx) {
-      const fxX = x(n), fxY = y(fx.value);
-      fixMark = `<path class="fixline" d="M${x(n - 1).toFixed(1)},${y(last).toFixed(1)} L${fxX.toFixed(1)},${fxY.toFixed(1)}"/>` +
+      const fxX = x(n + lost), fxY = y(fx.value);
+      // Without a measured drop there is no low point for the recovery line to start from.
+      fixMark = (lost ? '' : `<path class="fixline" d="M${x(n - 1).toFixed(1)},${y(last).toFixed(1)} L${fxX.toFixed(1)},${fxY.toFixed(1)}"/>`) +
         `<circle class="pt fix" cx="${fxX.toFixed(1)}" cy="${fxY.toFixed(1)}" r="4.5"/>` +
         `<circle class="hit" tabindex="0" role="img" aria-label="fix branch · ${esc(metric)} ${fmt(fx.value)}" cx="${
           fxX.toFixed(1)}" cy="${fxY.toFixed(1)}" r="13" data-tip="fix branch · ${esc(metric)} ${fmt(fx.value)}"/>`;
       labels += `<text class="lbl" x="${Math.min(fxX + 7, W).toFixed(1)}" y="${(fxY - 9).toFixed(1)}" text-anchor="end" style="fill:var(--good)">fixed ${fmt(fx.value)}</text>`;
     }
     svg.innerHTML = `<path class="area" d="${areaD}"/><path class="line" d="${pathD}"/>${fixMark}${pts}${labels}`;
-    $('sparkCap').innerHTML = `<span>${esc(String(runs[0].timestamp).slice(0, 10))}</span>
-      <span>${n} nightly runs · ${esc(metric)}</span><span>${esc(String(runs[n - 1].timestamp).slice(0, 10))}</span>`;
+    $('sparkCap').innerHTML = `<span>${esc(String(nights[0].timestamp).slice(0, 10))}</span>
+      <span>${nights.length} nightly runs · ${esc(metric)}</span><span>${esc(String(nights[nights.length - 1].timestamp).slice(0, 10))}</span>`;
     const tip = $('tip');
     const showTip = (h, cx, cy) => {
       tip.textContent = h.dataset.tip; tip.style.display = 'block';
@@ -770,7 +787,8 @@
     culprit:  () => `<span class="chip solid-bad">${ico('alert')}culprit</span>`,
     testing:  () => `<span class="chip accent"><span class="spin"></span>re-running</span>`,
     measured: () => `<span class="chip">${ico('flask')}measured</span>`,
-    untested: () => `<span class="chip">${ico('clock')}not needed</span>`,
+    failed:   () => `<span class="chip">${ico('x')}failed to run</span>`,
+    untested: () => `<span class="chip">${ico('clock')}${culpritSha() ? 'not needed' : 'not re-run'}</span>`,
   };
   function renderCommits() {
     if (!S.candidates) return;
@@ -797,14 +815,16 @@
         <span class="sha">${esc(S.fixBranch)}</span>
         <span style="margin-left:auto">${fixState() === 'fixed'
           ? `<span class="chip solid-good">${ico('check')}${esc(record.metric)} ${fmt(fx ? fx.value : '')}</span>`
-          : `<span class="chip">${ico('clock')}verifying</span>`}</span></div>` : '') +
+          : runIsLive() ? `<span class="chip">${ico('clock')}verifying</span>`
+          : fx ? `<span class="chip">${ico('flask')}${esc(record.metric)} ${fmt(fx.value)}</span>`
+          : `<span class="chip">${ico('clock')}not verified</span>`}</span></div>` : '') +
       (S.experiments.length ? `<details style="border-top:1px solid var(--border)">
         <summary style="padding:11px 16px; cursor:pointer; color:var(--muted); font-size:13px; list-style:none">
           ${ico('flask')} Every experiment Culprit ran (${S.experiments.length})</summary>
         <div class="tscroll"><table class="exp"><tr><th>#</th><th>ref</th><th>config</th><th>${esc(record.metric)}</th><th>verdict</th><th>time</th><th>why</th></tr>
         ${S.experiments.map((e, i) => {
           const onFix = S.fixBranch && e.ref === S.fixBranch;
-          const st = onFix ? fixState() : (verdictFor(e.value) || 'measured');
+          const st = experimentState(e);
           return `<tr><td>${i + 1}</td><td class="num">${esc(onFix ? S.fixBranch : short(e.sha))}</td>
             <td>${esc(e.config)}</td><td class="num">${e.status === 'ok' ? fmt(e.value) : 'failed'}</td>
             <td>${(CMT_CHIP[st === 'fixed' ? 'good' : st] || CMT_CHIP.measured)()}</td>
@@ -1019,7 +1039,8 @@
     lastSeq = Math.max(lastSeq, ev.seq); S.events++;
     const d = ev.data;
     switch (ev.kind) {
-      case 'metrics': S.metrics = d.runs; S.regression = d.regression; break;
+      case 'metrics': S.metrics = d.runs; S.regression = d.regression;
+        S.threshold = d.regression_threshold; S.higherIsBetter = d.higher_is_better; break;
       case 'candidates': S.candidates = d.commits; S.boundaries = { good: d.good_ref, bad: d.bad_ref }; break;
       case 'experiment_start': S.testing[String(d.sha || '').slice(0, 12)] = true; break;
       case 'experiment': delete S.testing[String(d.sha || '').slice(0, 12)]; S.experiments.push(d); break;
@@ -1057,6 +1078,9 @@
         if (!isCurrent() || es !== stream) return;
         stream.close(); es = null;
         try {
+          const missed = await api(`/api/runs/${id}/events?after=${lastSeq}`);
+          if (!isCurrent()) return;
+          for (const ev of missed) handle(ev);
           const fresh = await api('/api/runs/' + id);
           if (!isCurrent()) return;
           record = fresh;
@@ -1192,30 +1216,26 @@
 
   // ---------------------------------------------------------------- start form
   const SCENARIOS = [
-    { key: 'demo_repo', name: 'churn-model', blurb: 'F1 drops 0.83 → 0.66' },
-    { key: 'secondary_demo_repo', name: 'fraud-risk', blurb: 'PR-AUC drops 0.80 → 0.45' },
+    { key: 'demo_repo', scenario: 'churn', name: 'churn-model', blurb: 'F1 drops 0.83 → 0.66' },
+    { key: 'secondary_demo_repo', scenario: 'fraud', name: 'fraud-risk', blurb: 'PR-AUC drops 0.80 → 0.45' },
   ];
   function renderPresets() {
     $('presets').innerHTML = SCENARIOS.map(s => {
       const exists = config[s.key + '_exists'];
-      return `<button class="preset" data-key="${s.key}" data-name="${esc(s.name)}">
+      return `<button class="preset" data-key="${s.key}">
         ${ico(exists ? 'flask' : 'plus')}${esc(s.name)}
         <span style="color:var(--muted)">${esc(s.blurb)}</span>${exists ? '' : ` <span style="color:var(--muted)">· create</span>`}</button>`;
     }).join('');
-    $('presets').querySelectorAll('[data-key]').forEach(b => b.onclick = () => usePreset(b.dataset.key, b.dataset.name));
+    $('presets').querySelectorAll('[data-key]').forEach(b => b.onclick = () => usePreset(SCENARIOS.find(s => s.key === b.dataset.key)));
   }
-  async function usePreset(key, name) {
+  async function usePreset({ key, scenario, name }) {
     if (config[key + '_exists']) { $('repoInput').value = config[key]; $('startHint').textContent = ''; return; }
-    if (key !== 'demo_repo') {
-      $('startHint').textContent = `Run "culprit demo init-secondary" in a terminal to create ${name}.`;
-      return;
-    }
     $('startHint').innerHTML = `<span class="spin"></span> building the ${esc(name)} demo repository — this trains the model a few times…`;
     try {
-      const s = await api('/api/demo/init', { method: 'POST', body: JSON.stringify({ dest: 'demo/churn-model', force: true }) });
+      const s = await api('/api/demo/init', { method: 'POST', body: JSON.stringify({ scenario }) });
       $('repoInput').value = s.path;
-      $('startHint').textContent = `Ready — nightly f1 went ${s.f1_good} → ${s.f1_bad}.`;
-      config.demo_repo_exists = true; renderPresets();
+      $('startHint').textContent = s.created ? `Ready — nightly ${s.metric} went ${s.metric_good} → ${s.metric_bad}.` : '';
+      config[key + '_exists'] = true; renderPresets();
     } catch (e) { $('startHint').textContent = ''; toast('Could not build the demo repo: ' + e.message); }
   }
   async function start() {

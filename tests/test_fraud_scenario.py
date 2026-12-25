@@ -8,7 +8,8 @@ import pytest
 
 from culprit import gitutil
 from culprit.adapters.metric_store import JsonMetricStore, detect_regression
-from culprit.demo import fraud_project, scenarios
+from culprit.demo import builder, fraud_project, scenarios
+from culprit.demo.builder import is_built
 from culprit.demo.fraud_generator import CULPRIT_INDEX, make_transactions
 
 
@@ -16,6 +17,22 @@ from culprit.demo.fraud_generator import CULPRIT_INDEX, make_transactions
 def fraud_repo(tmp_path_factory: pytest.TempPathFactory) -> dict:
     dest = tmp_path_factory.mktemp("repo") / "fraud-risk"
     return scenarios.generate_scenario("fraud", dest, quiet=True)
+
+
+def test_a_finished_demo_counts_as_built(fraud_repo: dict, tmp_path: Path):
+    assert is_built(Path(fraud_repo["path"]))
+    assert not is_built(tmp_path)
+
+
+def test_a_demo_build_that_dies_does_not_count_as_built(tmp_path: Path, monkeypatch):
+    def dies(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(builder, "run_evaluation", dies)
+    with pytest.raises(KeyboardInterrupt):
+        scenarios.generate_scenario("fraud", tmp_path / "demo", quiet=True)
+    assert (tmp_path / "demo" / ".git" / builder.DEMO_MARKER).exists()  # so that it can be built again
+    assert not is_built(tmp_path / "demo")
 
 
 def _quick_metric(repo: Path, ref: str, scratch: Path, patch: tuple[str, str] | None = None) -> float:
@@ -28,9 +45,9 @@ def _quick_metric(repo: Path, ref: str, scratch: Path, patch: tuple[str, str] | 
     gitutil.add_worktree(repo, wt, sha)
     try:
         target = wt / "fraudrisk" / "preprocess.py"
-        src = target.read_text()
+        src = target.read_text(encoding="utf-8")
         assert patch[0] in src
-        target.write_text(src.replace(patch[0], patch[1]))
+        target.write_text(src.replace(patch[0], patch[1]), encoding="utf-8")
         import subprocess
         import sys
 
@@ -39,10 +56,11 @@ def _quick_metric(repo: Path, ref: str, scratch: Path, patch: tuple[str, str] | 
             [sys.executable, "-m", "fraudrisk.evaluate", "--config", "quick", "--out", str(out)],
             cwd=wt,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         assert proc.returncode == 0, proc.stderr
-        return json.loads(out.read_text())["pr_auc"]
+        return json.loads(out.read_text(encoding="utf-8"))["pr_auc"]
     finally:
         gitutil.remove_worktree(repo, wt)
 
@@ -73,7 +91,13 @@ def test_existing_tests_do_not_catch_the_bug(fraud_repo, tmp_path: Path):
     wt = tmp_path / "head"
     gitutil.add_worktree(repo, wt, "HEAD")
     try:
-        proc = subprocess.run([sys.executable, "-m", "pytest", "-q"], cwd=wt, capture_output=True, text=True)
+        proc = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q"],
+            cwd=wt,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         assert proc.returncode == 0, proc.stdout + proc.stderr
     finally:
         gitutil.remove_worktree(repo, wt)

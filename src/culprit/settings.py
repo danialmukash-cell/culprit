@@ -6,13 +6,21 @@ so the same code runs on a laptop, in CI, and inside an Amazon Bedrock AgentCore
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import find_dotenv, load_dotenv
 
-load_dotenv()  # no-op when there is no .env file
+log = logging.getLogger(__name__)
+
+# The working directory first; load_dotenv(None) searches upwards from this file, which only finds a
+# checkout's .env, never the one next to a project that uses an installed Culprit.
+load_dotenv(find_dotenv(usecwd=True) or None)
+
+DEFAULT_TEMPERATURE = 0.2
 
 
 def _env(name: str, default: str | None = None) -> str | None:
@@ -25,7 +33,32 @@ def _env_int(name: str, default: int) -> int:
     try:
         return int(raw) if raw is not None else default
     except ValueError:
+        log.warning("%s=%r is not an integer; using %s", name, raw, default)
         return default
+
+
+def _finite(raw: str | None) -> float | None:
+    try:
+        value = float(raw or "")
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _env_temperature() -> float | None:
+    """The sampling temperature; ``none`` means "do not send the parameter"."""
+    raw = _env("CULPRIT_MODEL_TEMPERATURE")
+    if raw is None:
+        return DEFAULT_TEMPERATURE
+    if raw.strip().lower() == "none":
+        return None
+    value = _finite(raw)
+    if value is None:
+        log.warning(
+            "CULPRIT_MODEL_TEMPERATURE=%r is neither a number nor 'none'; using %s", raw, DEFAULT_TEMPERATURE
+        )
+        return DEFAULT_TEMPERATURE
+    return value
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -45,8 +78,9 @@ class Settings:
     )
     model_id: str | None = field(default_factory=lambda: _env("CULPRIT_MODEL_ID"))
     aws_region: str | None = field(default_factory=lambda: _env("AWS_REGION", _env("AWS_DEFAULT_REGION")))
-    model_temperature: float = field(
-        default_factory=lambda: float(_env("CULPRIT_MODEL_TEMPERATURE", "0.2") or 0.2)
+    model_temperature: float | None = field(default_factory=_env_temperature)
+    model_temperature_explicit: bool = field(  # Anthropic models reject even the default value
+        default_factory=lambda: _finite(_env("CULPRIT_MODEL_TEMPERATURE")) is not None
     )
     model_max_tokens: int = field(default_factory=lambda: _env_int("CULPRIT_MODEL_MAX_TOKENS", 4096))
 
@@ -81,6 +115,11 @@ class Settings:
     host: str = field(default_factory=lambda: _env("CULPRIT_HOST", "127.0.0.1") or "127.0.0.1")
     port: int = field(default_factory=lambda: _env_int("CULPRIT_PORT", 8000))
     api_token: str | None = field(default_factory=lambda: _env("CULPRIT_API_TOKEN"))
+    allowed_hosts: tuple[str, ...] = field(  # Host headers accepted without an API token, besides localhost
+        default_factory=lambda: tuple(
+            h.strip().lower() for h in (_env("CULPRIT_ALLOWED_HOSTS") or "").split(",") if h.strip()
+        )
+    )
     demo_only: bool = field(default_factory=lambda: _env_bool("CULPRIT_DEMO_ONLY", False))
 
     def describe_model(self) -> str:

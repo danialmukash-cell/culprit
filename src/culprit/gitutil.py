@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,6 +11,11 @@ from pathlib import Path
 
 class GitError(RuntimeError):
     pass
+
+
+def redact(text: str) -> str:
+    """Drop ``user:password@`` from every URL in ``text``."""
+    return re.sub(r"://[^/\s]*@", "://", text)
 
 
 @dataclass
@@ -41,12 +47,13 @@ def run_git(
         ["git", *args],
         cwd=str(repo),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         env=full_env,
         timeout=timeout,
     )
     if check and proc.returncode != 0:
-        raise GitError(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}")
+        raise GitError(redact(f"git {' '.join(args)} failed ({proc.returncode}): {proc.stderr.strip()}"))
     return proc.stdout.strip()
 
 
@@ -72,8 +79,33 @@ def current_branch(repo: Path | str) -> str:
     return run_git(repo, "rev-parse", "--abbrev-ref", "HEAD")
 
 
+def resolve_base_branch(repo: Path | str, preferred: str, configured: bool = True) -> str:
+    """The branch a fix starts from: ``preferred`` if it exists, else origin's default, else the current one.
+
+    origin's copy of ``preferred`` counts only when someone ``configured`` the name. After a rename upstream,
+    an outdated origin/main stays in every clone that is not pruned, and it must not win by default.
+    """
+    candidates = [preferred]
+    if configured:
+        candidates.append(f"origin/{preferred}")
+    try:
+        remote = run_git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")  # e.g. origin/master
+        candidates += [remote.removeprefix("origin/"), remote]
+    except GitError:
+        pass
+    for ref in candidates:
+        try:
+            resolve_sha(repo, ref)
+            return ref
+        except GitError:
+            continue
+    return current_branch(repo)
+
+
 def log_range(repo: Path | str, good_ref: str, bad_ref: str) -> list[CommitInfo]:
     """Commits reachable from ``bad_ref`` but not ``good_ref``, oldest first."""
+    # Shas, not the caller's refs: git would parse a ref like "--output=file" as an option.
+    good, bad = resolve_sha(repo, good_ref), resolve_sha(repo, bad_ref)
     sep = "\x1f"
     out = run_git(
         repo,
@@ -82,7 +114,7 @@ def log_range(repo: Path | str, good_ref: str, bad_ref: str) -> list[CommitInfo]
         f"--format=%H{sep}%h{sep}%an{sep}%ad{sep}%s",
         "--date=short",
         "--name-only",
-        f"{good_ref}..{bad_ref}",
+        f"{good}..{bad}",
     )
     commits: list[CommitInfo] = []
     current: CommitInfo | None = None
@@ -123,7 +155,7 @@ def show_commit(repo: Path | str, ref: str, max_chars: int = 6000) -> dict:
 
 def read_file_at(repo: Path | str, path: str, ref: str = "HEAD") -> str:
     try:
-        return run_git(repo, "show", f"{ref}:{path}")
+        return run_git(repo, "show", f"{resolve_sha(repo, ref)}:{path}")
     except GitError as exc:
         raise GitError(f"cannot read '{path}' at '{ref}': {exc}") from exc
 

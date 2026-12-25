@@ -9,6 +9,7 @@ implementing :class:`MetricStore` — nothing else in the system knows where met
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Protocol
 
@@ -30,7 +31,7 @@ class JsonMetricStore:
     def list_runs(self, branch: str | None = None) -> list[MetricRun]:
         if not self.path.exists():
             raise FileNotFoundError(f"metric history not found at {self.path}")
-        payload = json.loads(self.path.read_text())
+        payload = json.loads(self.path.read_text(encoding="utf-8"))
         raw_runs = payload["runs"] if isinstance(payload, dict) else payload
         runs = [MetricRun.model_validate(r) for r in raw_runs]
         if branch:
@@ -40,10 +41,10 @@ class JsonMetricStore:
     def append(self, run: MetricRun) -> None:
         payload = {"runs": []}
         if self.path.exists():
-            payload = json.loads(self.path.read_text())
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
         payload.setdefault("runs", []).append(run.model_dump())
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(payload, indent=2))
+        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def detect_regression(
@@ -55,14 +56,34 @@ def detect_regression(
     """Find the most recent good->bad transition in a run history.
 
     Walks the successful runs oldest to newest and flags the latest step where the metric moved
-    against the "better" direction by at least ``threshold``. Returns ``None`` if no regression.
+    against the "better" direction by at least ``threshold`` or became NaN/infinite. Only runs of the
+    same config are compared, and a step from whose starting value the newest run is less than
+    ``threshold`` away has recovered and is not reported. Returns ``None`` if no regression.
     """
-    ok = [r for r in runs if r.status == "success" and metric in r.metrics]
-    window: RegressionWindow | None = None
-    for prev, cur in zip(ok, ok[1:]):
-        before, after = prev.metrics[metric], cur.metrics[metric]
+
+    def is_worse(before: float, after: float) -> bool:
+        if not math.isfinite(after):
+            return True
         drop = (before - after) if higher_is_better else (after - before)
-        if drop >= threshold:
+        return drop >= threshold - 1e-9  # 0.83 - 0.80 is slightly less than 0.03 in floating point
+
+    ok = [r for r in runs if r.status == "success" and metric in r.metrics]
+    newest = {r.config: r.metrics[metric] for r in ok}
+    last_value: dict[str, float] = {}
+    last_finite: dict[str, MetricRun] = {}
+    window: RegressionWindow | None = None
+    for cur in ok:
+        prev, after = last_finite.get(cur.config), cur.metrics[metric]
+        was_finite = math.isfinite(last_value.get(cur.config, math.nan))
+        last_value[cur.config] = after
+        if math.isfinite(after):
+            last_finite[cur.config] = cur
+        elif not was_finite:
+            continue  # still NaN: the window stays where the metric broke
+        if prev is None:
+            continue
+        before = prev.metrics[metric]
+        if is_worse(before, after) and is_worse(before, newest[cur.config]):
             window = RegressionWindow(
                 metric=metric,
                 last_good_run=prev,

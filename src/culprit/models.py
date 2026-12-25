@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field, WithJsonSchema, field_validator
 
 
 def utcnow_iso() -> str:
@@ -87,15 +88,38 @@ class ExperimentResult(BaseModel):
     stderr_tail: str = ""
     started_at: str = Field(default_factory=utcnow_iso)
 
+    @field_validator("metrics", mode="before")
+    @classmethod
+    def _drop_null_metrics(cls, value: Any) -> Any:
+        # Older run.json files hold null where the experiment reported NaN or infinity.
+        if isinstance(value, dict):
+            return {k: v for k, v in value.items() if v is not None}
+        return value
+
 
 # ------------------------------------------------------------------------------------------------
 # Final structured output of an investigation
 # ------------------------------------------------------------------------------------------------
 
 
+def _finite_or_none(value: float | None) -> float | None:
+    return value if value is None or math.isfinite(value) else None
+
+
+# JSON has no NaN: a report that held one would be saved as null and could not be read back.
+FiniteOrNone = Annotated[float | None, AfterValidator(_finite_or_none)]
+# The schema for the model says "NaN" and not null: Strands makes every nullable field optional.
+MeasuredValue = Annotated[
+    FiniteOrNone, WithJsonSchema({"anyOf": [{"type": "number"}, {"type": "string", "enum": ["NaN"]}]})
+]
+
+
 class EvidenceItem(BaseModel):
     ref: str = Field(..., description="Commit sha (short) or branch the evidence refers to")
-    metric_value: float = Field(..., description="Value of the tracked metric measured for this ref")
+    metric_value: MeasuredValue = Field(
+        ...,
+        description="Value of the tracked metric measured for this ref; NaN if it was not a finite number",
+    )
     verdict: Literal["good", "bad", "fixed"]
 
 
@@ -106,9 +130,11 @@ class IncidentReport(BaseModel):
         ..., description="One-line headline, e.g. 'F1 regression caused by categorical encoding refactor'"
     )
     metric: str
-    baseline_value: float = Field(..., description="Metric value before the regression")
-    regressed_value: float = Field(..., description="Metric value after the regression")
-    recovered_value: float | None = Field(
+    baseline_value: MeasuredValue = Field(..., description="Metric value before the regression")
+    regressed_value: MeasuredValue = Field(
+        ..., description="Metric value after the regression; NaN if it was not a finite number"
+    )
+    recovered_value: FiniteOrNone = Field(
         None, description="Metric value measured on the fix branch, if a fix was verified"
     )
     culprit_commit: str = Field(..., description="Short sha of the commit that introduced the regression")
@@ -165,6 +191,7 @@ class RunRecord(BaseModel):
     experiments: list[ExperimentResult] = Field(default_factory=list)
     fix_branch: str | None = None
     fix_worktree: str | None = None
+    base_branch: str | None = None  # what the fix branch was created from
     pending_interrupts: list[PendingInterrupt] = Field(default_factory=list)
     human_responses: list[dict[str, Any]] = Field(default_factory=list)
     report: IncidentReport | None = None

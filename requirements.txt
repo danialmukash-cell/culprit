@@ -1,4 +1,4 @@
-strands-agents>=1.55
+strands-agents>=1.71,<2
 strands-agents-tools>=0.2
 pydantic>=2.6
 pyyaml>=6.0

@@ -92,7 +92,7 @@ def test_stale_half_created_worktree_is_recreated(ctx: InvestigationContext, dem
     sha = demo_repo["commits"][1]["sha"]
     stale = ctx.worktrees_dir / sha[:12]
     stale.mkdir(parents=True)
-    (stale / "junk.txt").write_text("left behind by a crash")
+    (stale / "junk.txt").write_text("left behind by a crash", encoding="utf-8")
     result = tools.run_experiment(sha)
     assert result["status"] == "ok"
     assert not (stale / "junk.txt").exists()
@@ -108,6 +108,12 @@ def test_edit_and_write_guards(ctx: InvestigationContext):
     assert tools.write_file(".git/config", "x")["error"]
     assert tools.write_file("../outside.py", "x")["error"]
     assert tools.edit_file("does/not/exist.py", "a", "b")["error"]
+    outside = ctx.run_dir / "outside.txt"
+    outside.write_text("TOP-SECRET", encoding="utf-8")
+    branch = ctx.record.fix_branch
+    for path in ("../outside.txt", str(outside.resolve())):
+        assert tools.read_file(path, ref=branch).get("error") == "path escapes the repository"
+    assert "does not exist" in tools.read_file("churn", ref=branch)["error"]  # a directory
 
 
 def test_pull_request_requires_real_changes(ctx: InvestigationContext):
@@ -148,7 +154,7 @@ def test_loop_guard_cancels_repeated_identical_calls(ctx: InvestigationContext):
     result = agent("go")
     assert result.stop_reason == "end_turn"
     assert len(calls) == 3  # the 4th, 5th and 6th identical calls were cancelled, not executed
-    events = ctx.run_dir.joinpath("events.jsonl").read_text()
+    events = ctx.run_dir.joinpath("events.jsonl").read_text(encoding="utf-8")
     assert '"reason":"repeated_call"' in events.replace(" ", "")
 
 
@@ -219,25 +225,26 @@ def test_unknown_provider_never_falls_back(demo_repo, offline_settings: Settings
 def test_dirty_working_tree_is_reported_and_left_alone(demo_repo, offline_settings: Settings):
     repo = Path(demo_repo["path"])
     readme = repo / "README.md"
-    original = readme.read_text()
-    readme.write_text(original + "\nlocal uncommitted note\n")
+    original = readme.read_text(encoding="utf-8")
+    readme.write_text(original + "\nlocal uncommitted note\n", encoding="utf-8")
     try:
         mgr = RunManager(offline_settings)
         record = mgr.create_run(repo, auto_approve=True)
         assert any("uncommitted changes" in w for w in record.warnings)
         record = mgr.start(record.run_id, background=False)
         assert record.status == RunStatus.COMPLETED, record.error
-        assert readme.read_text().endswith("local uncommitted note\n")  # the user's edit survived untouched
+        # the user's edit survived untouched
+        assert readme.read_text(encoding="utf-8").endswith("local uncommitted note\n")
         gitutil.run_git(repo, "branch", "-D", record.fix_branch, check=False)
     finally:
-        readme.write_text(original)
+        readme.write_text(original, encoding="utf-8")
         gitutil.prune_worktrees(repo)
 
 
 def test_demo_force_refuses_to_delete_non_demo_directories(tmp_path: Path):
     victim = tmp_path / "my-real-project"
     victim.mkdir()
-    (victim / "important.txt").write_text("do not delete")
+    (victim / "important.txt").write_text("do not delete", encoding="utf-8")
     with pytest.raises(FileExistsError, match="not a Culprit-generated demo"):
         generate_scenario("churn", victim, force=True, quiet=True)
     assert (victim / "important.txt").exists()
@@ -276,4 +283,5 @@ def test_save_retries_a_temporary_windows_sharing_error(ctx, monkeypatch):
     monkeypatch.setattr(Path, "replace", temporarily_locked)
     ctx.save()
     assert len(attempts) == 2
-    assert RunRecord.model_validate_json((ctx.run_dir / "run.json").read_text()).run_id == ctx.record.run_id
+    saved = (ctx.run_dir / "run.json").read_text(encoding="utf-8")
+    assert RunRecord.model_validate_json(saved).run_id == ctx.record.run_id

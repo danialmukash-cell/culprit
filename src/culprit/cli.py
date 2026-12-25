@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import subprocess
 import sys
 import webbrowser
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import Any, Optional
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -25,12 +28,20 @@ app = typer.Typer(
 demo_app = typer.Typer(help="Reproducible demo repository.")
 app.add_typer(demo_app, name="demo")
 console = Console()
+OFFLINE = typer.Option(
+    False,
+    "--offline",
+    help="Use the scripted offline model: no credentials, but it only knows the churn demo.",
+)
 
 
-def _manager():
+def _manager(offline: bool = False):
     from culprit.service import RunManager
 
-    return RunManager(get_settings(refresh=True))
+    settings = get_settings(refresh=True)
+    if offline:
+        settings.model_provider = "scripted"
+    return RunManager(settings)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -86,10 +97,14 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
         console.print(f"[dim]status → {d['status']}[/]")
     elif kind == "report":
         r = d["report"]
+        before, after, fixed = (
+            "n/a" if r.get(k) is None else r[k]
+            for k in ("baseline_value", "regressed_value", "recovered_value")
+        )
         table = Table.grid(padding=(0, 2))
         table.add_row(
             "Metric",
-            f"{r['metric']}: {r['baseline_value']} → {r['regressed_value']} → fixed {r.get('recovered_value')}",
+            f"{r['metric']}: {before} → {after} → fixed {fixed}",
         )
         table.add_row("Culprit", f"{r['culprit_commit']} — {r['culprit_subject']}")
         table.add_row("Root cause", r["root_cause"])
@@ -141,6 +156,9 @@ def _ask_decision(pending) -> dict[str, Any]:
 
 @app.callback()
 def _main(verbose: bool = typer.Option(False, "--verbose", "-v", help="Show tool results and debug logs.")):
+    for stream in (sys.stdout, sys.stderr):  # a legacy code page has no ✔ or →: show "?", do not crash
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
     )
@@ -255,13 +273,13 @@ def investigate(
     auto_approve: bool = typer.Option(False, help="Skip human approval (CI / unattended)."),
     no_input: bool = typer.Option(False, help="Never prompt; exit when human input is required."),
     experiment_command: Optional[str] = typer.Option(None, help="Override the project's experiment command."),
+    offline: bool = OFFLINE,
 ):
     """Start an investigation and follow it in the terminal."""
-    settings = get_settings(refresh=True)
+    mgr = _manager(offline)
     if auto_approve:
-        settings.auto_approve = True
-    mgr = _manager()
-    mgr.settings = settings
+        mgr.settings.auto_approve = True
+    mgr.preflight()  # also part of start(), but by then a run that can never start would exist
     record = mgr.create_run(
         repo, metric=metric, task=task, project_overrides={"experiment_command": experiment_command}
     )
@@ -276,10 +294,11 @@ def investigate(
     mgr.start(record.run_id, background=True)
     last = _follow(mgr, record.run_id, 0, verbose)
     record = mgr.wait(record.run_id)
-    while record.status == RunStatus.AWAITING_HUMAN:
+    while record.status == RunStatus.AWAITING_HUMAN and not record.error:
         if no_input:
+            flag = " --offline" if offline else ""
             console.print(
-                f"[yellow]Human input required.[/] Resume with: culprit resume {record.run_id} --approve  (or --reject)"
+                f"[yellow]Human input required.[/] Resume with: culprit resume {record.run_id}{flag} --approve  (or --reject)"
             )
             raise typer.Exit(code=3)
         decision = _ask_decision(record.pending_interrupts)
@@ -296,18 +315,25 @@ def resume(
     reject: bool = typer.Option(False, "--reject", help="Reject the pending action."),
     answer: Optional[str] = typer.Option(None, help="Free-text answer to a question from the agent."),
     comment: str = typer.Option("", help="Optional comment for the agent."),
+    retry: bool = typer.Option(
+        False, "--retry", help="Continue a failed run instead of answering a question."
+    ),
+    offline: bool = OFFLINE,
 ):
     """Resume a run that is waiting for a human (works from any process — sessions are persisted)."""
-    if not (approve or reject or answer):
-        raise typer.BadParameter("pass --approve, --reject or --answer")
-    mgr = _manager()
+    if retry == bool(approve or reject or answer):
+        raise typer.BadParameter("pass --approve, --reject or --answer, or only --retry for a failed run")
+    mgr = _manager(offline)
     response: Any = {"decision": "approve" if approve else "reject", "comment": comment}
     if answer:
         response = answer
     mgr.get(run_id)  # raises RunNotFound for unknown ids
     existing = mgr.events(run_id)
     last = existing[-1].seq if existing else 0
-    mgr.respond(run_id, response, background=True)
+    if retry:
+        mgr.start(run_id, background=True)
+    else:
+        mgr.respond(run_id, response, background=True)
     _follow(mgr, run_id, last, getattr(_main, "verbose", False))
     _finish(mgr.wait(run_id))
 
@@ -319,6 +345,9 @@ def _finish(record) -> None:
         )
     elif record.status == RunStatus.FAILED:
         console.print(f"\n[bold red]✘ failed[/] {record.error}")
+        raise typer.Exit(code=1)
+    elif record.error:
+        console.print(f"\n[bold red]✘ the answer was not delivered, answer again:[/] {record.error}")
         raise typer.Exit(code=1)
     else:
         console.print(f"\nstatus: {record.status.value}")
@@ -334,7 +363,11 @@ def record_nightly_cmd(
     """What a nightly job does: evaluate HEAD and append the result to the metric store."""
     from culprit.automation import record_nightly
 
-    run = record_nightly(repo, config=config)
+    try:
+        run = record_nightly(repo, config=config)
+    except (RuntimeError, subprocess.TimeoutExpired) as exc:
+        console.print(f"[red]✘ nothing recorded:[/] {escape(str(exc))}")
+        raise typer.Exit(code=1)
     console.print(
         f"[green]✔[/] recorded {run.run_id}: commit {run.commit[:7]} {run.config} → "
         + ", ".join(f"{k}={v}" for k, v in run.metrics.items())
@@ -401,6 +434,9 @@ def watch(
 def clean(
     run_id: str = typer.Argument(..., help="Run id whose git worktrees should be removed."),
     delete_branch: bool = typer.Option(False, "--delete-branch", help="Also delete the run's fix branch."),
+    force: bool = typer.Option(
+        False, "--force", help="Also discard uncommitted changes, or clean a run that is marked as running."
+    ),
 ):
     """Remove a run's experiment/fix worktrees from the target repository (the run's files are kept)."""
     from culprit import gitutil
@@ -409,14 +445,36 @@ def clean(
     record = mgr.get(run_id)
     repo = Path(record.repo_path)
     run_dir = Path(mgr.runs_dir) / run_id
+    fix = run_dir / "fix"
+    if not force:
+        obstacles = []
+        if record.status in (RunStatus.RUNNING, RunStatus.REPORTING):
+            obstacles.append(f"[yellow]run {run_id} is {record.status.value}[/], unless its process is gone.")
+        if fix.exists():
+            try:
+                unsaved = bool(gitutil.run_git(fix, "status", "--porcelain"))
+                if unsaved:
+                    obstacles.append(f"[yellow]{fix} has uncommitted changes.[/] Commit them to keep them.")
+            except gitutil.GitError:
+                obstacles.append(
+                    f"[yellow]The repository of {fix} is gone[/], so this may be the only copy of the fix."
+                )
+        if obstacles:
+            console.print("\n".join([*obstacles, "--force removes the worktrees anyway."]))
+            raise typer.Exit(code=1)
     removed = 0
-    for wt in list((run_dir / "worktrees").glob("*")) + (
-        [run_dir / "fix"] if (run_dir / "fix").exists() else []
-    ):
-        gitutil.remove_worktree(repo, wt)
-        removed += 1
-    gitutil.prune_worktrees(repo)
-    if delete_branch and record.fix_branch:
+    has_repo = gitutil.is_repo(repo)
+    for wt in list((run_dir / "worktrees").glob("*")) + ([fix] if fix.exists() else []):
+        if has_repo:
+            gitutil.remove_worktree(repo, wt)
+        shutil.rmtree(wt, ignore_errors=True)  # for git, a worktree without its repository is not one
+        if wt.exists():
+            console.print(f"[yellow]could not remove {wt}[/] (is a file in it open?)")
+        else:
+            removed += 1
+    if has_repo:
+        gitutil.prune_worktrees(repo)
+    if has_repo and delete_branch and record.fix_branch:
         gitutil.run_git(repo, "branch", "-D", record.fix_branch, check=False)
         console.print(f"deleted branch {record.fix_branch}")
     console.print(f"[green]✔[/] removed {removed} worktree(s) for run {run_id}; run files kept in {run_dir}")
@@ -425,8 +483,6 @@ def clean(
 @app.command()
 def doctor():
     """Check the environment before a real run: git, Strands, AWS credentials and Bedrock model access."""
-    import shutil as _shutil
-
     settings = get_settings(refresh=True)
     table = Table(title="Culprit doctor")
     table.add_column("check")
@@ -442,7 +498,7 @@ def doctor():
         table.add_row(name, f"{mark} {detail}", hint)
 
     row("python", True, sys.version.split()[0])
-    row("git", bool(_shutil.which("git")), _shutil.which("git") or "not found", "install git")
+    row("git", bool(shutil.which("git")), shutil.which("git") or "not found", "install git")
     try:
         from importlib.metadata import version
 
@@ -547,12 +603,15 @@ def serve(
     host: Optional[str] = typer.Option(None, help="Bind host (default 127.0.0.1)."),
     port: Optional[int] = typer.Option(None, help="Port (default 8000)."),
     open_browser: bool = typer.Option(False, "--open", help="Open the dashboard in a browser."),
+    offline: bool = OFFLINE,
 ):
     """Run the web dashboard (live timeline, approvals, reports)."""
     import uvicorn
 
-    settings = get_settings(refresh=True)
-    host = host or settings.host
+    settings = get_settings(refresh=True)  # the web app uses this same object
+    if offline:
+        settings.model_provider = "scripted"
+    host = settings.host = host or settings.host
     port = port or settings.port
     url = f"http://{host}:{port}"
     console.print(f"[bold]Culprit dashboard[/] → {url}   (model: {settings.describe_model()})")
@@ -571,6 +630,10 @@ def serve(
             f"[bold yellow]⚠ Reachable on {host} without {' and '.join(missing)}.[/] Anyone who can reach this "
             "port can make Culprit run an arbitrary repository's experiment_command. See docs/self-hosting.md#security."
         )
+        if not settings.api_token:
+            console.print(
+                f"Without CULPRIT_API_TOKEN it only answers to localhost, {host} and CULPRIT_ALLOWED_HOSTS."
+            )
     if open_browser:
         webbrowser.open(url)
     uvicorn.run("culprit.web.app:app", host=host, port=port, log_level="warning")

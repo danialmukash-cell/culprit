@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import json
 import re
-import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -21,46 +19,19 @@ from typing import Any
 from culprit import gitutil
 from culprit.demo.scenarios import generate_scenario, get_scenario
 from culprit.models import RunRecord, RunStatus
+from culprit.procutil import run_command
 from culprit.service import RunManager
 from culprit.settings import Settings
-from culprit.tools.investigation import quote_arg, render_command
+from culprit.tools.investigation import numeric_metrics, quote_arg, render_command
 
-_PYTHON_SHIM_DIR: Path | None = None
-
-
-def _python_shim() -> Path:
-    """Ensure ``python`` resolves to the current interpreter for the project's commands."""
-    global _PYTHON_SHIM_DIR
-    if os.name == "nt":
-        return Path(sys.executable).parent
-    if _PYTHON_SHIM_DIR is None:
-        shim = Path(sys.prefix) / "culprit-shim"
-        try:
-            shim.mkdir(exist_ok=True)
-            link = shim / "python"
-            if not link.exists():
-                link.symlink_to(sys.executable)
-        except OSError:
-            shim = Path(sys.executable).parent
-        _PYTHON_SHIM_DIR = shim
-    return _PYTHON_SHIM_DIR
-
-
-def _run_in(repo: Path, command: str, timeout: int = 600) -> subprocess.CompletedProcess:
-    import os
-
-    env = {
-        **os.environ,
-        "PATH": f"{_python_shim()}{os.pathsep}{os.environ.get('PATH', '')}",
-        "PYTHONDONTWRITEBYTECODE": "1",
-    }
-    return subprocess.run(
-        command, shell=True, cwd=str(repo), capture_output=True, text=True, timeout=timeout, env=env
-    )
+TEST_TIMEOUT_S = 900
 
 
 def _measure(repo: Path, ref: str, project: dict[str, Any], scratch: Path) -> float | None:
-    """Independently run the project's fast experiment at ``ref`` and return the tracked metric."""
+    """Independently run the project's fast experiment at ``ref`` and return the tracked metric.
+
+    ``None`` means "not measured": the command failed, timed out or reported no finite value.
+    """
     sha = gitutil.resolve_sha(repo, ref)
     wt = scratch / f"eval-{sha[:12]}"
     gitutil.add_worktree(repo, wt, sha)
@@ -71,10 +42,14 @@ def _measure(repo: Path, ref: str, project: dict[str, Any], scratch: Path) -> fl
             config=quote_arg(project["default_config"]),
             out=quote_arg(str(out)),
         )
-        proc = _run_in(wt, cmd, timeout=int(project.get("experiment_timeout_s", 600)))
+        timeout = int(project.get("experiment_timeout_s", 600))
+        try:
+            proc = run_command(cmd, wt, timeout, shim_parent=scratch)
+        except subprocess.TimeoutExpired:
+            return None
         if proc.returncode != 0 or not out.exists():
             return None
-        return json.loads(out.read_text()).get(project["metric"])
+        return numeric_metrics(json.loads(out.read_text(encoding="utf-8"))).get(project["metric"])
     finally:
         gitutil.remove_worktree(repo, wt)
 
@@ -86,7 +61,9 @@ def _tests_pass(repo: Path, ref: str, project: dict[str, Any], scratch: Path) ->
     wt = scratch / f"tests-{sha[:12]}"
     gitutil.add_worktree(repo, wt, sha)
     try:
-        return _run_in(wt, project["test_command"], timeout=900).returncode == 0
+        return run_command(project["test_command"], wt, TEST_TIMEOUT_S, shim_parent=scratch).returncode == 0
+    except subprocess.TimeoutExpired:
+        return False  # None would mean that the project has no tests
     finally:
         gitutil.remove_worktree(repo, wt)
 
@@ -144,7 +121,9 @@ def evaluate_scenario(
             "task": task,
         }
     )
-    (mgr.runs_dir / run_id / "evaluation.json").write_text(json.dumps(result, indent=2, default=str))
+    (mgr.runs_dir / run_id / "evaluation.json").write_text(
+        json.dumps(result, indent=2, default=str), encoding="utf-8"
+    )
     return result
 
 
@@ -152,7 +131,7 @@ def score_run(record: RunRecord, truth: dict[str, Any], scenario_key: str, run_d
     """Compare a finished run with the scenario's ground truth, re-measuring the fix independently."""
     scenario = get_scenario(scenario_key)
     repo = Path(record.repo_path)
-    project = json.loads((run_dir / "project.json").read_text())
+    project = json.loads((run_dir / "project.json").read_text(encoding="utf-8"))
     report = record.report
     predicted = report.culprit_commit if report else None
     culprit_correct = bool(predicted) and truth["culprit"].startswith(predicted.strip())
@@ -203,7 +182,7 @@ def score_run(record: RunRecord, truth: dict[str, Any], scenario_key: str, run_d
 
     # Independent verification of the fix branch (never trust the agent's own numbers).
     fix_branch = record.fix_branch
-    base = project.get("main_branch", "main")
+    base = record.base_branch or project.get("main_branch", "main")
     scratch = run_dir / "evaluation-scratch"
     scratch.mkdir(exist_ok=True)
     verified: dict[str, Any] = {
@@ -264,12 +243,15 @@ def score_run(record: RunRecord, truth: dict[str, Any], scenario_key: str, run_d
 
     result["verified"] = verified
     result["guard_test_added"] = bool(verified["new_test_files"])
+    # A fix that was rejected or could not be submitted is committed on the branch, but not delivered.
+    result["pull_request_opened"] = bool(record.pull_request) and record.pull_request.get("mode") != "failed"
     result["success"] = bool(
         record.status == RunStatus.COMPLETED
         and culprit_correct
         and verified["culprit_bracketed_by_experiments"]
         and verified["metric_recovered"]
         and result["guard_test_added"]
+        and result["pull_request_opened"]
         and (verified["tests_pass_on_fix_branch"] in (True, None))
     )
     return result
@@ -287,6 +269,7 @@ def format_summary(result: dict[str, Any]) -> str:
         f"culprit measured    culprit {v.get('culprit_measured')} / parent {v.get('parent_measured')}  (bracketed by experiments: {v.get('culprit_bracketed_by_experiments')})",
         f"fix verified        metric recovered: {v.get('metric_recovered')}   tests pass: {v.get('tests_pass_on_fix_branch')}   files: {', '.join(v.get('files_changed', [])) or '-'}",
         f"guard test added    {result.get('guard_test_added')}  {', '.join(v.get('new_test_files', []))}",
+        f"pull request opened {result.get('pull_request_opened')}",
         f"mechanism mentioned {result.get('mechanism_mentioned')}  {result.get('mechanism_keywords_found')}",
         f"root cause          {(result.get('root_cause') or '').strip()[:300]}",
         f"SUCCESS             {result.get('success')}",
