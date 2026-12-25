@@ -88,7 +88,8 @@ class ExperimentResult(BaseModel):
     note: str = ""
     stderr_tail: str = ""
     diverged: bool = False  # the run finished, but the tracked metric is NaN or infinite
-    after_edits: int = 0  # on the fix branch: how many of the run's edits this experiment includes
+    # On the fix branch: how many of the run's edits this experiment includes. None in older records.
+    after_edits: int | None = None
     started_at: str = Field(default_factory=utcnow_iso)
 
     @field_validator("metrics", mode="before")

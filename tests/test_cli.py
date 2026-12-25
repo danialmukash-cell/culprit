@@ -110,6 +110,46 @@ def test_unusable_nightly_result_is_a_message_not_a_traceback(tiny_repo: Path):
     assert "bad shape [/8, 3] in [/opt/ml/train.py]" in " ".join(result.output.split())
 
 
+TEXT = "make: *** [/build/train.mk:12: train] Error 1"  # Rich reads [/build...] as a closing tag
+
+
+@pytest.mark.parametrize(
+    "kind, data",
+    [
+        ("thought", {"text": TEXT}),
+        ("tool_start", {"tool": "notify", "input": {"message": TEXT}}),
+        ("tool_end", {"status": "error", "result_preview": TEXT}),
+        ("tool_end", {"status": "error", "cancelled": TEXT}),
+        ("experiment", {"status": "failed", "stderr_tail": TEXT}),
+        ("pull_request", {"mode": "failed", "error": TEXT}),
+        ("decision", {"decision": "reject", "tool": "notify", "comment": TEXT}),
+        ("error", {"error": TEXT}),
+        ("report", {"report": {"title": TEXT, "root_cause": "x", "fix_summary": "x"}}),
+        ("report", {"report": {"title": "x", "root_cause": TEXT, "fix_summary": "x"}}),
+        ("report", {"report": {"title": "x", "root_cause": "x", "fix_summary": TEXT}}),
+    ],
+)
+def test_text_from_outside_is_printed_as_it_is(capsys, monkeypatch, kind, data):
+    from rich.console import Console
+
+    from culprit import cli
+    from culprit.models import TraceEvent
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    if kind == "report":
+        rest = {"metric": "f1", "culprit_commit": None, "culprit_subject": None, "confidence": "low"}
+        data = {"report": {**rest, **data["report"]}}
+    cli._render(TraceEvent(seq=1, kind=kind, data=data))
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+def test_show_prints_the_report_as_it_is(manager, repo, monkeypatch):
+    monkeypatch.setattr(RunManager, "report_markdown", lambda self, run_id: f"# {TEXT}")
+    result = CliRunner().invoke(app, ["show", "some-run"])
+    assert result.exit_code == 0, result.output
+    assert "[/build/train.mk:12: train]" in result.output
+
+
 def test_output_survives_a_console_that_cannot_encode_it(tmp_path: Path):
     env = {**os.environ, "PYTHONIOENCODING": "ascii:strict", "CULPRIT_MODEL_PROVIDER": "scripted"}
     done = subprocess.run(

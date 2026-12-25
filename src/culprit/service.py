@@ -602,6 +602,7 @@ class RunManager:
         fix = ctx.fix_worktree
         if fix and fix.exists() and ctx.record.pull_request is None:  # nothing has committed the edits yet
             try:
+                ctx.keep_only_edits()
                 if gitutil.run_git(fix, "status", "--porcelain"):
                     gitutil.commit_all(fix, "culprit: proposed fix (no pull request)")
             except (gitutil.GitError, OSError, subprocess.TimeoutExpired) as exc:

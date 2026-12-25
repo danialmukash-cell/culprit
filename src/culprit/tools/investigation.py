@@ -25,7 +25,14 @@ from strands.types.tools import ToolContext
 from culprit import gitutil
 from culprit.adapters.metric_store import detect_regression
 from culprit.context import InvestigationContext
-from culprit.evidence import NO_COMMIT, WIP, measured_section, proven_commits, pull_request_refusal
+from culprit.evidence import (
+    WIP,
+    measured_section,
+    opened_pull_request,
+    proven_commits,
+    pull_request_refusal,
+    team_note,
+)
 from culprit.models import ExperimentResult, RecordedRegression, TestRun
 from culprit.procutil import run_command
 
@@ -184,13 +191,14 @@ class InvestigationTools:
             bad_ref: Commit sha or ref of the first known-bad state.
         """
         try:
-            commits = gitutil.log_range(self.ctx.repo, good_ref, bad_ref)
+            good_sha, bad_sha = (gitutil.resolve_sha(self.ctx.repo, ref) for ref in (good_ref, bad_ref))
+            commits = gitutil.log_range(self.ctx.repo, good_sha, bad_sha)
         except gitutil.GitError as exc:
             return {"error": str(exc)}
         data = [c.to_dict() for c in commits]
         self.ctx.emit(
             "candidates",
-            {"good_ref": good_ref[:12], "bad_ref": bad_ref[:12], "commits": data},
+            {"good_ref": good_sha[:12], "bad_ref": bad_sha[:12], "commits": data},
         )
         return {"good_ref": good_ref, "bad_ref": bad_ref, "count": len(data), "commits": data}
 
@@ -249,6 +257,7 @@ class InvestigationTools:
         record = self.ctx.record
         fix_wt = self.ctx.fix_worktree
         if fix_wt is not None and ref in {record.fix_branch, "fix", "fix-branch"}:
+            self.ctx.keep_only_edits()
             return fix_wt, gitutil.resolve_sha(fix_wt, "HEAD") + WIP, True
         sha = gitutil.resolve_sha(self.ctx.repo, ref)
         wt = self.ctx.worktrees_dir / sha[:12]
@@ -263,7 +272,7 @@ class InvestigationTools:
         """Check out a commit in an isolated worktree, run the project's training/evaluation command and return its metrics.
 
         Results are cached per (commit, config). Pass the fix branch name as ``ref`` to evaluate
-        your uncommitted changes on the fix branch. This is the ground truth for deciding whether a
+        the changes you made there with edit_file and write_file. This is the ground truth for deciding whether a
         commit is good or bad — use it instead of guessing from diffs.
 
         Args:
@@ -290,7 +299,7 @@ class InvestigationTools:
                     # cache hit that omitted it used to shadow the real measurement for this commit.
                     payload["tracked_metric"] = project.metric
                     payload["value"] = cached.metrics.get(project.metric)
-                    self.ctx.emit("experiment", payload)
+                    self._emit_experiment(payload)
                     return payload
 
         self.ctx.emit("experiment_start", {"ref": ref, "sha": sha[:12], "config": config, "note": note})
@@ -348,10 +357,13 @@ class InvestigationTools:
         payload = result.model_dump()
         payload["tracked_metric"] = project.metric
         payload["value"] = (metrics or {}).get(project.metric)
-        self.ctx.emit("experiment", payload)
+        self._emit_experiment(payload)
         if metrics is None:
             payload["error"] = f"experiment failed after {attempts} attempt(s): {last_error}"
         return payload
+
+    def _emit_experiment(self, payload: dict[str, Any]) -> None:
+        self.ctx.emit("experiment", {**payload, "proven": proven_commits(self.ctx)})
 
     @staticmethod
     def _parse_metrics(out_path: Path, stdout: str) -> dict[str, Any] | None:
@@ -419,9 +431,18 @@ class InvestigationTools:
             return None, {"error": "path escapes the repository"}
         return target, None
 
+    def _edit_path(self, path: str) -> tuple[Path | None, dict | None]:
+        if opened := opened_pull_request(self.ctx):
+            return None, {"error": f"the pull request is open already: {opened['url']}. Finish and report."}
+        return self._fix_path(path)
+
     def _record_edit(self, target: Path) -> None:
-        assert self.ctx.fix_worktree is not None
-        path = target.relative_to(self.ctx.fix_worktree.resolve()).as_posix()
+        """Stage the file. The index holds the fix: everything else in the worktree is a by-product of a run."""
+        wt = self.ctx.fix_worktree
+        assert wt is not None
+        path = target.relative_to(wt.resolve()).as_posix()
+        # -f: also a file that git ignores
+        gitutil.run_git(wt, "--literal-pathspecs", "add", "-f", "--", path)
         self.ctx.record.fix_edits.append(path)
         self.ctx.save()
 
@@ -437,7 +458,7 @@ class InvestigationTools:
             old_text: Exact existing text to replace (must be unique in the file).
             new_text: Replacement text.
         """
-        target, err = self._fix_path(path)
+        target, err = self._edit_path(path)
         if err:
             return err
         assert target is not None
@@ -493,7 +514,7 @@ class InvestigationTools:
             path: File path relative to the repository root.
             content: Full file content.
         """
-        target, err = self._fix_path(path)
+        target, err = self._edit_path(path)
         if err:
             return err
         assert target is not None
@@ -518,12 +539,15 @@ class InvestigationTools:
         cwd = self.ctx.fix_worktree or self.ctx.repo
         started = time.time()
         try:
+            self.ctx.keep_only_edits()
             proc = run_command(
                 project.test_command,
                 cwd,
                 min(project.experiment_timeout_s, 900),
                 shim_parent=self.ctx.run_dir,
             )
+        except gitutil.GitError as exc:
+            return {"error": str(exc)}
         except subprocess.TimeoutExpired:
             self._record_tests(passed=False)
             return {"passed": False, "error": "tests timed out"}
@@ -566,13 +590,14 @@ class InvestigationTools:
         record = self.ctx.record
         wt = self.ctx.fix_worktree
         assert record.fix_branch is not None and wt is not None
-        body = f"{body.rstrip()}\n\n{measured_section(self.ctx)}"
-        status = gitutil.run_git(wt, "status", "--porcelain")
-        if status:
-            try:
+        # The facts come first: an unclosed comment or code block in the model's text would hide them.
+        body = f"{measured_section(self.ctx)}\n## Written by the model\n\n{body}"
+        try:
+            self.ctx.keep_only_edits()
+            if gitutil.run_git(wt, "status", "--porcelain"):
                 gitutil.commit_all(wt, title)
-            except gitutil.GitError as exc:
-                return {"error": f"could not commit fix: {exc}"}
+        except gitutil.GitError as exc:
+            return {"error": f"could not commit fix: {exc}"}
         try:
             # Again, because the branch can have been renamed while the run waited for a human.
             base = gitutil.resolve_base_branch(
@@ -604,12 +629,13 @@ class InvestigationTools:
     def notify(self, channel: str, message: str) -> dict:
         """Post a short notification (e.g. to the team's Slack channel) summarizing the outcome.
 
+        The recorded measurements and the state of the pull request are added to it.
+
         Args:
             channel: Channel name, e.g. "#ml-alerts".
             message: Plain-text message (keep it under ~600 characters).
         """
-        if not proven_commits(self.ctx):
-            message = f"{message}\n{NO_COMMIT}"
+        message = f"{message}\n\n{team_note(self.ctx)}"
         try:
             result = self.ctx.notifier.send(channel, message)
         except Exception as exc:

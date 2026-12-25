@@ -52,7 +52,7 @@ def is_worse(before: float, after: float, higher_is_better: bool, threshold: flo
     if not math.isfinite(after):
         return True
     drop = (before - after) if higher_is_better else (after - before)
-    return drop >= threshold - 1e-9  # 0.83 - 0.80 is slightly less than 0.03 in floating point
+    return drop > 0 and drop >= threshold - 1e-9  # 0.83 - 0.80 is slightly less than 0.03 in floating point
 
 
 def detect_regression(

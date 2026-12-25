@@ -94,6 +94,57 @@ vm.runInContext(source,ctx);
   if(twice !== 'good,bad,failed,bad,fixed') throw Error('Every attempt needs its own verdict: ' + twice);
   console.log('PASS: a fix is judged by its own value, also when the metric had become NaN');
 
+  // The page repeats what evidence.py decided; it has no rule of its own for naming a commit or passing a fix.
+  const answer = html.slice(html.indexOf('  const isFix = (e) =>'), html.indexOf('  function renderReport() {'));
+  const rail = html.slice(html.indexOf('  const STAGES = ['), html.indexOf('  function renderRail() {'));
+  const events = html.slice(html.indexOf('  const blank = () =>'), html.indexOf('  const toolEls = {};'))
+    + html.slice(html.indexOf('  function handle(ev) {'), html.indexOf('  function paint() {'));
+  const steps = [0.9, 0.875, 0.85, 0.825].map((value, i) => ({sha: `${i}`.repeat(12), value}));
+  const show = (status, evs) => {
+    const parts = {};
+    const pageCtx = vm.createContext({
+      record: {metric:'f1', status}, config: {}, current:'r', lastSeq:0, renderEvent(){}, renderReport(){}, esc:String, ico:()=>'',
+      short: (s) => String(s).slice(0, 7), fmt:String, safeHref:String, $: (id) => parts[id] ||= {},
+    });
+    vm.runInContext(events + rail + answer, pageCtx);
+    pageCtx.evs = [
+      ['metrics', {runs:[], regression:{last_good_commit:steps[0].sha, first_bad_commit:steps[3].sha, baseline_value:0.9, regressed_value:0.825},
+        regression_threshold:0.03, higher_is_better:true}],
+      ['candidates', {good_ref:steps[0].sha, bad_ref:steps[3].sha,
+        commits: steps.slice(1).map((s, i) => ({sha:s.sha, subject:'s', author:'x', parents:[steps[i].sha]}))}],
+      ...evs].map(([kind, data], i) => ({seq:i + 1, kind, data}));
+    vm.runInContext('evs.forEach(handle); renderAnswer(); var stages = stageStates();', pageCtx);
+    return {text: Object.values(parts).map(p => p.innerHTML || '').join(' ').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' '), ...pageCtx.stages};
+  };
+  const ran = (s, proven, more) => ['experiment', {status:'ok', sha:s.sha, ref:s.sha, value:s.value, config:'smoke', proven, ...more}];
+  const small = steps.map(s => ran(s, []));
+  for(const [status, evs] of [['running', small], ['failed', small], ['awaiting_human', [...small, ['interrupt', {interrupts:[{}]}]]]]) {
+    const seen = show(status, evs);
+    if(seen.text.includes('Broken by') || seen.prove === 'done') throw Error(`Four small steps prove no commit (${status}): ${seen.text}`);
+    if(seen.text.includes('Looking for the commit') !== (status === 'running')) throw Error(`Still looking? (${status}): ${seen.text}`);
+  }
+  if(!show('running', [...small, ran(steps[2], [steps[2].sha])]).text.includes('Broken by 2222222')) throw Error('A proven commit is not named');
+  if(show('running', [...small, ran(steps[2], [steps[1].sha, steps[2].sha])]).text.includes('Broken by')) throw Error('Two proven drops do not single out one commit');
+  console.log('PASS: before the report the page names only a commit that the run has proven');
+
+  const fixRun = (value, more) => ran({sha:steps[3].sha + '+wip', value}, [], {ref:'culprit/fix-1', ...more});
+  const fixed = (report, ...evs) => show('completed', [...small, ['fix_started', {branch:'culprit/fix-1'}], ...evs,
+    ['report', {report: {culprit_commit:'2222222', confidence:'high', files_changed:['a.py'], not_proven:[], recovered_value:null, pull_request:null, ...report}}]]);
+  const stale = fixed({not_proven:['The fix changed after it was measured (a.py).']}, fixRun(0.9), ['tests', {passed:true}], ['edit', {}]);
+  for(const claim of ['after fix', 'recovered', 'green', 'Proved']) if(stale.text.includes(claim)) throw Error(`"${claim}" for a fix that is not verified: ${stale.text}`);
+  if(!stale.text.includes('fix not verified') || stale.fix !== 'fail') throw Error('The fix is not verified: ' + stale.fix + ' ' + stale.text);
+  const alias = fixed({recovered_value:0.9, pull_request:'u'}, fixRun(0.9, {ref:'fix'}), fixRun(0.31, {config:'full'}));
+  if(!alias.text.includes('0.9 after fix') || !alias.text.includes('Proved, fixed and verified') || alias.fix !== 'done') throw Error('A verified fix: ' + alias.fix + ' ' + alias.text);
+  const nameless = fixed({recovered_value:0.9, pull_request:'u', culprit_commit:null, not_proven:['No commit is proven']}, fixRun(0.9));
+  if(nameless.fix !== 'done' || nameless.prove !== 'fail' || nameless.text.includes('not verified')) throw Error('Only the commit is open: ' + nameless.text);
+  const partial = fixed({recovered_value:0.88, pull_request:'u', not_proven:['The recovery is partial']}, fixRun(0.88));
+  if(partial.text.includes('Proved, fixed') || partial.text.includes('not verified')) throw Error('A partial recovery: ' + partial.text);
+  const waits = show('awaiting_human', [...small.slice(1), ['fix_started', {branch:'culprit/fix-1'}], fixRun(0.9), ['interrupt', {interrupts:[{}]}]]);
+  if(waits.text.includes('not proven')) throw Error('The human is asked only about a verified fix: ' + waits.text);
+  const older = fixed({recovered_value:0.9, not_proven:undefined}, fixRun(0.9));
+  if(!older.text.includes('not checked against')) throw Error('A report from an older version was never checked: ' + older.text);
+  console.log('PASS: the page calls a fix verified only when the report does');
+
   const chart = html.slice(html.indexOf('  function renderSpark() {'), html.indexOf("  window.addEventListener('resize'"));
   const drawn = {spark:{clientWidth:300,setAttribute(){},querySelectorAll:()=>[]}, sparkCap:{}, tip:{}};
   const night = (i, value) => ({run_id:'n'+i,commit:'c'+i,status:'success',timestamp:'2026-01-0'+i,metrics:{f1:value}});

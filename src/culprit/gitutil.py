@@ -205,6 +205,12 @@ def commit_all(repo: Path | str, message: str, author: str = "Culprit <culprit@e
     return run_git(repo, "rev-parse", "HEAD")
 
 
+def keep_staged(worktree: Path | str) -> None:
+    """Make the files equal to the index: undo unstaged changes, delete new and ignored files."""
+    run_git(worktree, "checkout", "--", ".")
+    run_git(worktree, "clean", "-ffdxq")
+
+
 def diff_worktree(worktree: Path | str) -> str:
     """Unified diff of uncommitted changes (including new files) in a worktree."""
     run_git(worktree, "add", "-N", "-A")  # make new files show up in the diff

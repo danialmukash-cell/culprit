@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 import yaml
 
+from culprit import gitutil
 from culprit.adapters.github import PullRequestClient
 from culprit.adapters.metric_store import MetricStore
 from culprit.adapters.slack import Notifier
@@ -101,6 +102,11 @@ class InvestigationContext:
     @property
     def fix_worktree(self) -> Path | None:
         return Path(self.record.fix_worktree) if self.record.fix_worktree else None
+
+    def keep_only_edits(self) -> None:
+        """Drop what experiments and tests left on the fix branch: what runs there is what a pull request holds."""
+        if self.fix_worktree and self.record.base_sha:  # older records did not stage the edits
+            gitutil.keep_staged(self.fix_worktree)
 
     def metrics_history_path(self) -> Path:
         p = Path(self.project.metrics_history)

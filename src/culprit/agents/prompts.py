@@ -31,8 +31,10 @@ Method (follow it, but think for yourself)
 5. Explain: show_commit(culprit) and read_file the touched files at HEAD. Identify the precise mechanism
    (what changed and *why* it degrades the metric), not just the location.
 6. Fix: start_fix, then make the smallest correct change with edit_file (copy old_text verbatim from
-   read_file). Verify with run_experiment(ref=<fix branch>) — the metric must recover to the good level,
-   compared with the commit the branch started from (measure base_sha too if you have not yet).
+   read_file). Verify with run_experiment(ref=<fix branch>), using the config that showed the drop — the metric
+   must recover to the good level, compared with the commit the branch started from (measure base_sha too if
+   you have not yet). Only what you change with edit_file and write_file stays on the fix branch: files that an
+   experiment or a test run leaves there are deleted.
    Then add a focused regression test with write_file that would have caught this bug, and run_tests.
    After any later change to the code, measure and test again: open_pull_request checks the final code.
    If the fix or the tests fail, iterate; do not declare success without measured recovery.

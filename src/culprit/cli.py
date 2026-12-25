@@ -53,17 +53,17 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
     d = event.data
     kind = event.kind
     if kind == "thought":
-        console.print(f"[italic dim]{d['text']}[/]")
+        console.print(f"[italic dim]{escape(d['text'])}[/]")
     elif kind == "tool_start":
         if d["tool"] == "IncidentReport":
             console.print("[bold cyan]▶ composing the structured incident report[/]")
             return
         args = ", ".join(f"{k}={_fmt(v)}" for k, v in d.get("input", {}).items())
-        console.print(f"[bold cyan]▶ {d['tool']}[/]([dim]{args}[/])")
+        console.print(f"[bold cyan]▶ {d['tool']}[/]([dim]{escape(args)}[/])")
     elif kind == "tool_end" and (verbose or d.get("status") != "success" or d.get("cancelled")):
         note = d.get("cancelled") or d.get("result_preview", "")
         style = "yellow" if d.get("cancelled") else ("red" if d.get("status") != "success" else "dim")
-        console.print(f"  [{style}]↳ {str(note)[:300]}[/]")
+        console.print(f"  [{style}]↳ {escape(str(note)[:300])}[/]")
     elif kind == "experiment":
         val = d.get("value")
         if d.get("status") == "ok":
@@ -72,7 +72,7 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
                 f"  [green]↳ {d.get('tracked_metric', 'metric')} = {val}[/] [dim]{d['sha'][:7]} {d.get('config')} {d.get('duration_s')}s{cached}[/]"
             )
         else:
-            console.print(f"  [red]↳ experiment failed: {d.get('stderr_tail', '')[:200]}[/]")
+            console.print(f"  [red]↳ experiment failed: {escape(d.get('stderr_tail', '')[:200])}[/]")
     elif kind == "candidates":
         console.print(f"  [dim]↳ {len(d['commits'])} candidate commit(s) in the window[/]")
     elif kind == "edit":
@@ -82,17 +82,18 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
             f"  [{'green' if d.get('passed') else 'red'}]↳ tests {'passed' if d.get('passed') else 'FAILED'}[/]"
         )
     elif kind == "pull_request":
-        console.print(f"  [green]↳ pull request ({d.get('mode')}): {d.get('url') or d.get('error')}[/]")
+        where = escape(str(d.get("url") or d.get("error")))
+        console.print(f"  [green]↳ pull request ({d.get('mode')}): {where}[/]")
     elif kind == "notification":
         console.print(f"  [green]↳ notified {d.get('channel')} via {d.get('mode')}[/]")
     elif kind == "decision":
         console.print(
-            f"[bold]{'✔ approved' if d['decision'] == 'approve' else '✘ rejected'}[/] {d['tool']} {d.get('comment', '')}"
+            f"[bold]{'✔ approved' if d['decision'] == 'approve' else '✘ rejected'}[/] {d['tool']} {escape(d.get('comment', ''))}"
         )
     elif kind == "budget_exhausted":
         console.print(f"[yellow]experiment budget exhausted ({d['spent']}/{d['max']})[/]")
     elif kind == "error":
-        console.print(f"[bold red]error: {d['error']}[/]")
+        console.print(f"[bold red]error: {escape(d['error'])}[/]")
     elif kind == "status":
         console.print(f"[dim]status → {d['status']}[/]")
     elif kind == "report":
@@ -110,13 +111,13 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
         table.add_row("Culprit", escape(culprit))
         for reason in r.get("not_proven", []):
             table.add_row("Not proven", escape(reason))
-        table.add_row("Root cause", r["root_cause"])
-        table.add_row("Fix", r["fix_summary"])
-        table.add_row("Guard test", str(r.get("guard_test")))
-        table.add_row("Pull request", str(r.get("pull_request")))
+        table.add_row("Root cause", escape(r["root_cause"]))
+        table.add_row("Fix", escape(r["fix_summary"]))
+        table.add_row("Guard test", escape(str(r.get("guard_test"))))
+        table.add_row("Pull request", escape(str(r.get("pull_request"))))
         table.add_row("Confidence", r["confidence"])
         style = "yellow" if r.get("not_proven") else "green"
-        console.print(Panel(table, title=f"Incident report — {r['title']}", border_style=style))
+        console.print(Panel(table, title=f"Incident report — {escape(r['title'])}", border_style=style))
 
 
 def _fmt(value: Any) -> str:
@@ -599,7 +600,7 @@ def show(run_id: str = typer.Argument(...)):
     mgr = _manager()
     md = mgr.report_markdown(run_id)
     if md:
-        console.print(md)
+        console.print(md, markup=False)
     else:
         record = mgr.get(run_id)
         console.print(f"run {run_id}: {record.status.value} {record.error or ''}")

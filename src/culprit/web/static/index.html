@@ -542,7 +542,7 @@
   let current = null, record = null, es = null, lastSeq = 0;
   const blank = () => ({ events: 0, metrics: null, regression: null, candidates: null, boundaries: {},
                          experiments: [], testing: {}, fixBranch: null, report: null, pr: null,
-                         interrupts: [], testsPassed: null, decided: false, toolCalls: 0, modelCalls: 0 });
+                         interrupts: [], testsPassed: null, proven: [], decided: false, toolCalls: 0, modelCalls: 0 });
   let S = blank();
   const toolEls = {};
 
@@ -562,7 +562,7 @@
     st.detect = S.regression ? 'done' : (record && record.status === 'queued' ? 'idle' : 'active');
     if (S.regression) st.prove = culprit ? 'done' : S.report ? 'fail' : (S.candidates ? 'active' : 'idle');
     const fix = fixState();
-    if (culprit) st.fix = fix === 'fixed' || (fix === 'measured' && !runIsLive()) ? 'done' : (S.fixBranch ? 'active' : 'idle');
+    if (S.fixBranch) st.fix = fix === 'fixed' || (fix === 'measured' && !runIsLive()) ? 'done' : S.report ? 'fail' : 'active';
     if (awaiting) st.approve = 'wait';
     else if (decided || S.pr) st.approve = 'done';
     if (S.pr && S.pr.url) st.ship = (S.report || (record && record.status === 'completed')) ? 'done' : 'active';
@@ -625,15 +625,22 @@
     return ex ? ex.value : null;
   }
   function boardCulprit() {
-    if (!S.candidates) return null;
-    const proven = S.candidates.find((c, i) => stateOf(c.sha) === 'bad' && (c.parents
-      ? c.parents.length && c.parents.every(p => stateOf(p) === 'good')
-      : i === 0 || stateOf(S.candidates[i - 1].sha) === 'good'));  // recorded before the event held parents
-    return proven ? short(proven.sha) : null;
+    // evidence.py decides what is proven; the colours of the list are only a reading aid.
+    const proven = (S.candidates || []).filter(c => S.proven.includes(c.sha));
+    return proven.length === 1 ? short(proven[0].sha) : null;
   }
   const culpritSha = () => (S.report ? S.report.culprit_commit : boardCulprit());
-  function fixExperiment() { return S.experiments.filter(e => S.fixBranch && e.ref === S.fixBranch && e.status === 'ok').slice(-1)[0]; }
-  function fixState() { const e = fixExperiment(); return e ? experimentState(e) : 'untested'; }
+  function fixExperiment() { return S.experiments.filter(e => isFix(e) && e.status === 'ok').slice(-1)[0]; }
+  function fixState() {
+    const e = fixExperiment();
+    if (e && S.report && S.report.not_proven) return S.report.recovered_value != null ? 'fixed' : 'bad';
+    return e ? experimentState(e) : 'untested';
+  }
+  // The report holds the value that was compared with the unfixed code; the last experiment may be another one.
+  function fixValue() {
+    const e = fixExperiment();
+    return S.report && S.report.recovered_value != null ? S.report.recovered_value : e ? e.value : null;
+  }
   function experimentState(e) {
     if (e.status !== 'ok') return 'failed';
     const verdict = verdictFor(e.value);
@@ -651,7 +658,7 @@
   function renderAnswer() {
     const reg = S.regression, rep = S.report, fx = fixExperiment();
     const metric = (record && record.metric) || 'metric';
-    const recovered = fx ? fx.value : (rep && rep.recovered_value != null ? rep.recovered_value : null);
+    const recovered = fixValue();
 
     $('metricFlow').innerHTML = [
       `<div class="mv was"><span class="n">${reg ? fmt(reg.baseline_value) : '—'}</span>
@@ -662,7 +669,7 @@
       recovered != null
         ? `<span class="flow-arrow">${ico('arrow')}</span>${!fx || fixState() === 'fixed'
           ? `<div class="mv fixed"><span class="n">${fmt(recovered)}</span><span class="c">${ico('check')} after fix</span></div>`
-          : `<div class="mv pending"><span class="n">${fmt(recovered)}</span><span class="c">fix not proven</span></div>`}`
+          : `<div class="mv pending"><span class="n">${fmt(recovered)}</span><span class="c">${fixState() === 'measured' ? 'on the fix branch' : 'fix not proven'}</span></div>`}`
         : `<span class="flow-arrow">${ico('arrow')}</span>
            <div class="mv pending"><span class="n">?</span><span class="c">after fix</span></div>`,
     ].join('');
@@ -673,7 +680,7 @@
     const rows = [];
     rows.push(culprit
       ? `<div class="amrow">${ico('commit')}<div>Broken by <b><code>${esc(short(culprit))}</code></b>${cand ? ` — ${esc(cand.subject)}` : ''}${cand ? ` <span style="color:var(--muted)">· ${esc(cand.author)}</span>` : ''}</div></div>`
-      : `<div class="amrow">${ico('search')}<div>${rep ? 'No commit is proven by the measurements' : 'Looking for the commit that caused it…'}</div></div>`);
+      : `<div class="amrow">${ico('search')}<div>${rep || !runIsLive() || S.interrupts.length ? 'No commit is singled out by the measurements' : 'Looking for the commit that caused it…'}</div></div>`);
     if (S.fixBranch) rows.push(`<div class="amrow">${ico('branch')}<div>Fix on <b><code>${esc(S.fixBranch)}</code></b>${
       fixState() === 'fixed' ? ` — metric recovered` : ''}${S.testsPassed === true ? `, test suite green` : S.testsPassed === false ? `, <span style="color:var(--bad)">tests failing</span>` : ''}</div></div>`);
     rows.push(`<div class="amrow">${ico('flask')}<div><b>${spent}</b> experiment${spent === 1 ? '' : 's'} actually re-run${
@@ -695,10 +702,14 @@
       // The approval card right above already says this loudly; a second banner is noise.
       strip.className = ''; strip.innerHTML = '';
     } else if (record && record.status === 'completed' && rep) {
-      const [ok, said] = !rep.culprit_commit ? [false, 'No commit is proven']
-        : (rep.not_proven || []).length ? [false, 'Commit proven, fix not verified']
-        : rep.recovered_value == null ? [true, 'Commit proven, no fix made']
-        : [true, `${rep.pull_request ? 'Proved, fixed and verified' : 'Proved and fixed, no pull request'}`];
+      const gaps = !rep.not_proven || rep.not_proven.length > 0;
+      const fix = !(rep.files_changed || []).length ? 'no fix made'
+        : rep.pull_request ? 'pull request opened'   // which needs a verified fix
+        : gaps ? 'fix not verified' : 'fix verified, no pull request';
+      const ok = !!rep.culprit_commit && !gaps;
+      const said = !rep.not_proven ? 'Older run, not checked against its measurements'
+        : ok && rep.pull_request ? 'Proved, fixed and verified'
+        : `${rep.culprit_commit ? 'Commit proven' : 'No commit is singled out'}, ${fix}`;
       strip.className = `verdict-strip ${ok ? 'ok' : 'warn'}`;
       strip.innerHTML = `${ico(ok ? 'shield' : 'alert', 'lg')}<span class="grow">${said} — ${esc(rep.confidence)} confidence</span>`;
     } else if (record && (record.status === 'running' || record.status === 'reporting' || record.status === 'queued')) {
@@ -738,7 +749,7 @@
     const H = 132, L = 6, R = 6, T = 20, B = 20, n = runs.length;
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
     svg.setAttribute('height', H);
-    const fx = fixExperiment();
+    const fx = fixExperiment() && { value: fixValue() };
     const vals = runs.map(r => r.metrics[metric]);
     if (fx) vals.push(fx.value);
     let lo = Math.min(...vals), hi = Math.max(...vals);
@@ -827,7 +838,7 @@
       (S.fixBranch ? `<div class="edge bot">${ico('branch')}<span>fix branch</span>
         <span class="sha">${esc(S.fixBranch)}</span>
         <span style="margin-left:auto">${fixState() === 'fixed'
-          ? `<span class="chip solid-good">${ico('check')}${esc(record.metric)} ${fmt(fx ? fx.value : '')}</span>`
+          ? `<span class="chip solid-good">${ico('check')}${esc(record.metric)} ${fmt(fixValue())}</span>`
           : runIsLive() ? `<span class="chip">${ico('clock')}verifying</span>`
           : fx ? `<span class="chip">${ico('flask')}${esc(record.metric)} ${fmt(fx.value)}</span>`
           : `<span class="chip">${ico('clock')}not verified</span>`}</span></div>` : '') +
@@ -836,7 +847,7 @@
           ${ico('flask')} Every experiment Culprit ran (${S.experiments.length})</summary>
         <div class="tscroll"><table class="exp"><tr><th>#</th><th>ref</th><th>config</th><th>${esc(record.metric)}</th><th>verdict</th><th>time</th><th>why</th></tr>
         ${S.experiments.map((e, i) => {
-          const onFix = S.fixBranch && e.ref === S.fixBranch;
+          const onFix = S.fixBranch && isFix(e);
           const st = experimentState(e);
           return `<tr><td>${i + 1}</td><td class="num">${esc(onFix ? S.fixBranch : short(e.sha))}</td>
             <td>${esc(e.config)}</td><td class="num">${e.status === 'ok' ? fmt(e.value) : 'failed'}</td>
@@ -1059,9 +1070,11 @@
         S.threshold = d.regression_threshold; S.higherIsBetter = d.higher_is_better; break;
       case 'candidates': S.candidates = d.commits; S.boundaries = { good: d.good_ref, bad: d.bad_ref }; break;
       case 'experiment_start': S.testing[String(d.sha || '').slice(0, 12)] = true; break;
-      case 'experiment': delete S.testing[String(d.sha || '').slice(0, 12)]; S.experiments.push(d); break;
+      case 'experiment': delete S.testing[String(d.sha || '').slice(0, 12)]; S.experiments.push(d);
+        S.proven = d.proven || []; break;
       case 'fix_started': S.fixBranch = d.branch; break;
       case 'tests': S.testsPassed = !!d.passed; break;
+      case 'edit': case 'write': S.testsPassed = null; break;   // the tests ran on other code
       case 'interrupt': S.interrupts = d.interrupts; if (record) record.status = 'awaiting_human'; break;
       case 'decision': case 'auto_approved': S.interrupts = []; S.decided = true; break;
       case 'pull_request': S.pr = d; break;
