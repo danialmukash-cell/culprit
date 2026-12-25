@@ -1,6 +1,7 @@
 """Claims need measurements: what the code itself refuses, whatever the model says."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -9,9 +10,9 @@ from scripted_runs import use_policy, wants_report
 from culprit import gitutil
 from culprit.agents.scripted_model import AssistantTurn, ToolCall, observed_calls
 from culprit.context import InvestigationContext
-from culprit.evidence import commit_problem, pull_request_refusal, settle_report
+from culprit.evidence import commit_problem, settle_report
 from culprit.models import IncidentReport, RunRecord, RunStatus
-from culprit.service import RunManager
+from culprit.service import RunManager, render_report_markdown
 from culprit.tools.investigation import InvestigationTools
 
 PASS, FAIL = 'python -c "raise SystemExit(0)"', 'python -c "raise SystemExit(1)"'
@@ -194,16 +195,16 @@ def test_a_file_that_only_sounds_like_a_test_counts_as_code(tools: Investigation
     assert "latest_model.py" in reason and "tests/data.json" in reason
 
 
-def test_project_code_that_is_named_like_a_test_counts_as_code(tools: InvestigationTools):
-    """An experiment may import train_test.py. A file of tests is another matter."""
-    commit_code(tools.ctx.repo, train_test_py="RATE = 1\n", test_old_py="def test_old():\n    pass\n")
+@pytest.mark.parametrize("name", ["train_test.py", "test_time_augmentation.py"])
+def test_a_measured_file_that_is_named_like_a_test_counts_as_code(tools: InvestigationTools, name):
+    """The experiment ran with it, so it may import it. A test that is added later is another matter."""
+    commit_code(tools.ctx.repo, train_test_py="def train():\n    pass\ndef test():\n    return 1\n")
     tools.run_experiment("HEAD")
     branch = start_fix(tools)
+    tools.write_file("test_time_augmentation.py", "RATE = 1\n")
     tools.run_experiment(branch)
-    tools.edit_file("test_old.py", "pass", "assert True")
-    tools.edit_file("train_test.py", "1", "2")
-    reason = refused(tools)
-    assert "train_test.py" in reason and "test_old.py" not in reason
+    tools.edit_file(name, "1", "2")
+    assert name in refused(tools)
     tools.run_experiment(branch)
     assert tools.open_pull_request("fix", "body")["mode"] == "local"
 
@@ -244,6 +245,33 @@ def test_a_config_that_does_not_show_the_regression_says_nothing_about_the_fix(t
     tools.run_experiment(branch, config="full")
     assert tools.open_pull_request("fix", "body")["mode"] == "local"
     assert settle(tools, bad).recovered_value == 0.9
+
+
+def test_a_refusal_says_how_to_show_that_a_config_says_nothing(tools: InvestigationTools):
+    good = commit_configs(tools.ctx.repo, smoke=0.9, tiny=0.6)
+    bad = commit_configs(tools.ctx.repo, smoke=0.5, tiny=0.6)
+    record_history(tools.ctx.repo, **{good: 0.9, bad: 0.5})
+    tools.get_metric_history()
+    branch = start_fix(tools, None)
+    tools.write_file("by_config.json", '{"smoke": 0.9, "tiny": 0.6, "note": 1}')
+    for ref, config in ((good, "smoke"), (bad, "smoke"), (branch, "smoke"), (bad, "tiny"), (branch, "tiny")):
+        tools.run_experiment(ref, config=config)
+    assert f'run_experiment(ref="{good[:12]}", config="tiny")' in refused(tools)
+    tools.run_experiment(good, config="tiny")
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+
+
+def test_leaving_out_a_comparison_does_not_hide_a_bad_result(tools: InvestigationTools):
+    good = commit_configs(tools.ctx.repo, smoke=0.9, full=0.9)
+    bad = commit_configs(tools.ctx.repo, smoke=0.5, full=0.9)
+    record_history(tools.ctx.repo, **{good: 0.9, bad: 0.5})
+    tools.get_metric_history()
+    branch = start_fix(tools, None)
+    tools.write_file("by_config.json", '{"smoke": 0.9, "full": 0.2}')
+    for ref, config in ((good, "smoke"), (bad, "smoke"), (branch, "smoke"), (good, "full"), (branch, "full")):
+        tools.run_experiment(ref, config=config)
+    reason = refused(tools)
+    assert "0.2" in reason and f'run_experiment(ref="{bad[:12]}", config="full")' in reason
 
 
 def test_a_fix_that_harms_a_config_without_the_regression_gets_no_pull_request(tools: InvestigationTools):
@@ -320,6 +348,27 @@ open(sys.argv[2], "w").write('{{"f1": ' + line + '}}')
     assert len(report.evidence) == 1 + len(results) - results.count("no number")  # every measurement is shown
 
 
+@pytest.mark.parametrize("again", ["the same content", "taken back"])
+def test_an_edit_that_changes_nothing_does_not_erase_a_bad_measurement(
+    tools: InvestigationTools, tmp_path, again
+):
+    works = tmp_path / "works"
+    source = f"""import os, sys
+open(sys.argv[2], "w").write('{{"f1": ' + ("0.9" if os.path.exists({str(works)!r}) else "0.5") + '}}')
+"""
+    commit_code(tools.ctx.repo, exp_py=source)
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools, None)
+    tools.write_file("note.txt", "does nothing\n")
+    tools.run_experiment(branch)
+    if again == "taken back":
+        tools.write_file("note.txt", "x\n")
+    tools.write_file("note.txt", "does nothing\n")
+    works.touch()
+    assert tools.run_experiment(branch)["value"] == 0.9
+    assert "0.5" in refused(tools)
+
+
 def test_a_retry_after_a_crash_counts(tools: InvestigationTools, tmp_path):
     flag = tmp_path / "works"
     source = f"import os, shutil, sys\nassert os.path.exists({str(flag)!r})\n"
@@ -340,27 +389,200 @@ def test_a_measurement_of_unknown_code_does_not_count(tools: InvestigationTools)
     tools.run_experiment("HEAD")
     branch = start_fix(tools)
     tools.run_experiment(branch)
-    stored = json.loads(tools.ctx.record.model_dump_json())
-    for experiment in stored["experiments"]:
-        del experiment["after_edits"]
-    for name in ("base_sha", "fix_edits"):
-        del stored[name]
-    tools.ctx.record = RunRecord.model_validate(stored)
+    tools = InvestigationTools(as_older_version(tools.ctx))
     assert "not known which code" in refused(tools)
     tools.run_experiment(branch)
     assert tools.open_pull_request("fix", "body")["mode"] == "local"
 
 
-def test_a_fix_that_an_older_version_committed_can_still_be_delivered(tools: InvestigationTools):
-    tools.run_experiment("HEAD")
+def as_older_version(ctx: InvestigationContext) -> InvestigationContext:
+    """The run as origin/main stored it: the edits are in the worktree, but not staged or recorded."""
+    gitutil.run_git(ctx.fix_worktree, "reset", "-q")
+    stored = json.loads(ctx.record.model_dump_json())
+    for name in ("base_sha", "fix_tree", "fix_head", "fix_tests"):
+        del stored[name]
+    for experiment in stored["experiments"]:
+        del experiment["tree"]
+    return replace(ctx, record=RunRecord.model_validate(stored))
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_the_fix_of_an_older_version_is_not_lost(tools: InvestigationTools, committed):
     branch = start_fix(tools)
-    gitutil.commit_all(tools.ctx.fix_worktree, "proposed fix")
-    tools.ctx.record.base_sha = None
+    tools.write_file("tests/test_guard.py", "")
+    if committed:  # its run had failed
+        gitutil.commit_all(tools.ctx.fix_worktree, "proposed fix")
+    tools = InvestigationTools(as_older_version(tools.ctx))
+    tools.run_experiment("HEAD")
     tools.run_experiment(branch)
-    assert "no changes" not in (pull_request_refusal(tools.ctx) or "")
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    assert settle(tools, None).files_changed == ["metrics.json", "tests/test_guard.py"]
 
 
 # What was measured is what the pull request holds. The experiment and the tests may leave files behind.
+
+# Answers from a cache that an earlier run left in the same directory.
+CACHES = """import os, shutil, sys
+if not os.path.exists("cache.json"):
+    shutil.copy("metrics.json", "cache.json")
+shutil.copy("cache.json", sys.argv[2])
+"""
+
+
+def in_pull_request(tools: InvestigationTools) -> list[str]:
+    branch = tools.ctx.record.fix_branch
+    return on_branch(tools, "diff", "--name-only", tools.ctx.record.base_sha, branch).split()
+
+
+def test_no_commit_is_blamed_for_what_an_earlier_run_left_behind(tools: InvestigationTools):
+    """The experiment resumes from a checkpoint: the parent has one from its first config, the commit does not."""
+    parent = commit_code(
+        tools.ctx.repo,
+        exp_py="""import json, os, sys
+resumed = os.path.exists("checkpoint")
+open("checkpoint", "w").close()
+json.dump({"f1": 0.9 if resumed else 0.5}, open(sys.argv[2], "w"))
+""",
+    )
+    innocent = commit_code(tools.ctx.repo, README="only words\n")
+    for ref, config in ((parent, "smoke"), (parent, "full"), (innocent, "full")):
+        assert tools.run_experiment(ref, config=config)["value"] == 0.5
+    assert settle(tools, innocent).culprit_commit is None
+
+
+def test_a_second_attempt_does_not_see_what_the_first_one_left(tools: InvestigationTools):
+    crashes_once = "import os, sys\nif not os.path.exists('x'):\n    open('x', 'w'); sys.exit(1)\n"
+    commit_code(tools.ctx.repo, exp_py=crashes_once + CACHES)
+    assert tools.run_experiment("HEAD")["status"] == "failed"
+
+
+def test_a_checkout_that_cannot_be_deleted_blocks_nothing(tools: InvestigationTools, monkeypatch):
+    """A program that the experiment started may still hold a file in it."""
+    monkeypatch.setattr(gitutil, "remove_worktree", lambda *args: None)
+    commit_code(tools.ctx.repo, exp_py=CACHES)
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools, 0.8)
+    assert tools.run_experiment(branch)["value"] == 0.8
+    tools.write_file("metrics.json", '{"f1": 0.9}')
+    assert tools.run_experiment(branch)["value"] == 0.9
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+
+
+def add_submodule(repo: Path, tmp_path: Path) -> None:
+    library = tmp_path / "library"
+    library.mkdir()
+    gitutil.run_git(library, "init", "-q", "-b", "main")
+    (library / "rate.json").write_text("{}", encoding="utf-8")
+    gitutil.commit_all(library, "library")
+    gitutil.run_git(
+        repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "vendor"
+    )
+    gitutil.commit_all(repo, "use the library")
+
+
+def test_a_write_into_a_submodule_is_not_measured(tools: InvestigationTools, tmp_path):
+    """No pull request can hold it, so an experiment must not see it either."""
+    add_submodule(tools.ctx.repo, tmp_path)
+    source = """import os, shutil, sys
+shutil.copy("vendor/new.json" if os.path.exists("vendor/new.json") else "metrics.json", sys.argv[2])
+"""
+    commit_code(tools.ctx.repo, exp_py=source)
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools, None)
+    assert "submodule" in tools.write_file("vendor/new.json", '{"f1": 0.9}')["error"]
+    tools.write_file("note.txt", "does nothing\n")
+    assert tools.run_experiment(branch)["value"] == 0.5
+    assert "0.5" in refused(tools)
+
+
+def test_a_repository_that_updates_submodules_by_itself(tools: InvestigationTools, tmp_path):
+    add_submodule(tools.ctx.repo, tmp_path)
+    gitutil.run_git(tools.ctx.repo, "config", "submodule.recurse", "true")
+    tools.run_experiment("HEAD")
+    assert tools.run_experiment(start_fix(tools))["value"] == 0.9
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+
+
+def test_files_that_git_would_convert_stay_out_of_the_pull_request(tools: InvestigationTools):
+    """big.csv was committed with CRLF before .gitattributes said that it is text."""
+    (tools.ctx.repo / "big.csv").write_bytes(b"a\r\nb\r\n")
+    gitutil.commit_all(tools.ctx.repo, "data")
+    (tools.ctx.repo / ".gitattributes").write_text("*.csv text\n", encoding="utf-8")
+    gitutil.run_git(tools.ctx.repo, "add", ".gitattributes")
+    gitutil.run_git(
+        tools.ctx.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "text"
+    )
+    tools.run_experiment("HEAD")
+    tools.run_experiment(start_fix(tools))
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    assert in_pull_request(tools) == ["metrics.json"] == settle(tools, None).files_changed
+
+
+def test_files_that_the_experiment_stages_stay_out_of_the_pull_request(tools: InvestigationTools):
+    source = """import shutil, subprocess, sys
+shutil.copy("metrics.json", sys.argv[2])
+open("metrics.json", "w").write('{"f1": 0.1}')
+subprocess.run(["git", "add", "-A"], check=True)
+"""
+    commit_code(tools.ctx.repo, exp_py=source)
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools)
+    tools.run_experiment(branch)
+    tools.write_file("tests/test_guard.py", "")
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    assert in_pull_request(tools) == ["metrics.json", "tests/test_guard.py"]
+    assert "0.9" in on_branch(tools, "show", f"{branch}:metrics.json")
+
+
+def test_a_second_fix_branch_does_not_inherit_the_measurements_of_the_first(tools: InvestigationTools):
+    tools.run_experiment("HEAD")
+    tools.run_experiment(start_fix(tools))
+    gitutil.run_git(tools.ctx.repo, "worktree", "remove", "--force", str(tools.ctx.fix_worktree))
+    assert tools.start_fix("culprit/fix-2")["already_started"] is False
+    assert "no changes" in refused(tools)
+    tools.write_file("tests/test_guard.py", "")
+    assert "run_experiment" in refused(tools)
+    assert settle(tools, None).recovered_value is None
+
+
+def test_commits_that_somebody_else_made_on_the_fix_branch(tools: InvestigationTools):
+    """They were not measured, so they are not delivered; and they are not undone either."""
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools)
+    tools.run_experiment(branch)
+    worktree = tools.ctx.fix_worktree
+    (worktree / "metrics.json").write_text('{"f1": 0.1}', encoding="utf-8")
+    theirs = gitutil.commit_all(worktree, "my own idea")
+    assert "outside this run" in refused(tools)
+    tools.ctx.record.status = RunStatus.COMPLETED
+    RunManager._cleanup_worktrees(tools.ctx)
+    assert on_branch(tools, "rev-parse", branch) == theirs
+
+
+def test_a_commit_hook_that_changes_the_fix_stops_the_pull_request(tools: InvestigationTools):
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools)
+    tools.run_experiment(branch)
+    hook = tools.ctx.repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\necho '{\"f1\": 0.1}' > metrics.json\ngit add metrics.json\n", newline="\n")
+    hook.chmod(0o755)
+    reason = refused(tools)
+    assert "hook" in reason and "metrics.json" in reason
+    hook.unlink()
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    assert "0.9" in on_branch(tools, "show", f"{branch}:metrics.json")
+
+
+def test_tests_run_without_the_files_of_experiments_and_say_so(tools: InvestigationTools):
+    source = 'import shutil, sys\nshutil.copy("metrics.json", sys.argv[2])\nopen("model.bin", "w").close()\n'
+    commit_code(tools.ctx.repo, exp_py=source)
+    tools.ctx.project.test_command = "python -c \"open('model.bin')\""
+    tools.run_experiment("HEAD")
+    tools.run_experiment(start_fix(tools))
+    result = tools.run_tests()
+    assert result["passed"] is False and "fresh checkout" in result["note"]
+    assert "fresh checkout" in refused(tools)
 
 
 def test_a_fix_in_an_ignored_file_is_part_of_the_pull_request(tools: InvestigationTools):
@@ -403,14 +625,7 @@ open("log.txt", "w").write("trained")
 
 def test_an_experiment_does_not_see_what_the_one_before_it_left(tools: InvestigationTools):
     (tools.ctx.repo / ".gitignore").write_text("cache.json\n", encoding="utf-8")
-    commit_code(
-        tools.ctx.repo,
-        exp_py="""import os, shutil, sys
-if not os.path.exists("cache.json"):
-    shutil.copy("metrics.json", "cache.json")
-shutil.copy("cache.json", sys.argv[2])
-""",
-    )
+    commit_code(tools.ctx.repo, exp_py=CACHES)
     tools.run_experiment("HEAD")
     branch = start_fix(tools)
     assert tools.run_experiment(branch)["value"] == 0.9
@@ -425,6 +640,18 @@ def test_a_proposed_fix_without_a_pull_request_holds_only_the_edits(tools: Inves
     tools.ctx.record.status = RunStatus.COMPLETED
     RunManager._cleanup_worktrees(tools.ctx)
     assert on_branch(tools, "diff", "--name-only", "HEAD", branch) == "metrics.json"
+
+
+def test_an_edit_after_a_failed_pull_request_is_kept(tools: InvestigationTools, monkeypatch):
+    monkeypatch.setattr(tools.ctx.pr_client, "open_pull_request", lambda *a: 1 / 0)
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools)
+    tools.run_experiment(branch)
+    assert tools.open_pull_request("fix", "body")["mode"] == "failed"
+    tools.write_file("model.py", "x = 1\n")
+    tools.ctx.record.status = RunStatus.COMPLETED
+    RunManager._cleanup_worktrees(tools.ctx)
+    assert in_pull_request(tools) == ["metrics.json", "model.py"] == settle(tools, None).files_changed
 
 
 def test_an_open_pull_request_is_final(tools: InvestigationTools):
@@ -603,6 +830,24 @@ def test_a_drop_that_was_repaired_before_the_regression_is_not_its_cause(tools: 
     assert report.culprit_commit is None and "last good" in report.not_proven[0]
 
 
+@pytest.mark.parametrize("suggested", ["broken", "real", None])
+def test_a_drop_that_was_repaired_later_is_not_the_cause(tools: InvestigationTools, suggested):
+    good = commit_value(tools.ctx.repo, 0.9, "good")
+    shas = {"broken": commit_value(tools.ctx.repo, 0.5, "breaks it")}
+    repaired = commit_value(tools.ctx.repo, 0.9, "repairs it")
+    shas["real"] = commit_value(tools.ctx.repo, 0.4, "the real one")
+    record_history(tools.ctx.repo, **{good: 0.9, shas["real"]: 0.4})
+    tools.get_metric_history()
+    for ref in (good, shas["broken"], repaired):
+        tools.run_experiment(ref)
+    report = settle(tools, shas.get(suggested))
+    assert report.culprit_commit is None
+    if suggested == "broken":
+        assert repaired[:7] in report.not_proven[0]
+    tools.run_experiment(shas["real"])
+    assert settle(tools, shas.get(suggested)).culprit_commit == shas["real"][:7]
+
+
 @pytest.mark.parametrize("suggested", [None, "HEAD~1", "deadbeef"])
 def test_the_measurements_name_the_commit_even_if_the_model_does_not(tools: InvestigationTools, suggested):
     tools.run_experiment("HEAD~1")
@@ -614,31 +859,61 @@ def test_the_measurements_name_the_commit_even_if_the_model_does_not(tools: Inve
     assert report.root_cause.startswith("Not proven")  # it may be about another commit
 
 
-def test_words_after_the_commit_do_not_matter(tools: InvestigationTools):
+@pytest.mark.parametrize("text", ["{} (f1 0.5)", "commit {}", "{}: f1 0.5", "`{}`"])
+def test_words_around_the_commit_do_not_matter(tools: InvestigationTools, text):
     tools.run_experiment("HEAD~1")
     tools.run_experiment("HEAD")
     bad = head(tools.ctx)[:7]
-    report = settle(tools, f"{bad} (f1 0.5)")
+    report = settle(tools, text.format(bad))
     assert report.culprit_commit == bad and report.not_proven == []
 
 
-def test_two_proven_commits_leave_the_choice_open(tools: InvestigationTools):
+@pytest.mark.parametrize("pick", [None, 0, 1])
+def test_two_proven_commits_leave_the_choice_open(tools: InvestigationTools, pick):
+    """Each explains a part of the drop. The word of the model does not decide between them."""
     first = head(tools.ctx)
     second = commit_value(tools.ctx.repo, 0.3, "worse still")
     for ref in (f"{first}~1", first, second):
         tools.run_experiment(ref)
-    report = settle(tools, None)
-    assert report.culprit_commit is None
+    report = settle(tools, None if pick is None else (first, second)[pick])
+    assert report.culprit_commit is None and report.confidence == "low"
     assert first[:7] in report.not_proven[0] and second[:7] in report.not_proven[0]
+    tools.notify("#ml-alerts", "x")
+    assert "none is singled out" in tools.ctx.record.notifications[0]["message"]
+
+
+def events(tools: InvestigationTools, *kinds: str) -> list[dict]:
+    lines = (tools.ctx.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    return [event["data"] for event in map(json.loads, lines) if event["kind"] in kinds]
+
+
+def test_events_say_whether_the_fix_still_counts_as_verified(tools: InvestigationTools):
+    """The dashboard shows it before there is a report."""
+    tools.run_experiment("HEAD~1")
+    branch = start_fix(tools)
+    tools.run_experiment(branch)
+    tools.run_experiment("HEAD")
+    tools.write_file("tests/test_guard.py", "")
+    tools.edit_file("metrics.json", "0.9", "0.1")
+    recovered = [event["recovered"] for event in events(tools, "experiment", "write", "edit")]
+    verified = {"value": 0.9, "config": "smoke", "without_fix": 0.5, "good": 0.9}
+    assert recovered == [None, None, None, verified, verified, None]
+
+
+def test_tests_that_time_out_are_an_event_too(tools: InvestigationTools):
+    tools.ctx.project.test_command = 'python -c "import time; time.sleep(30)"'
+    tools.ctx.project.experiment_timeout_s = 1
+    start_fix(tools)
+    tools.run_tests()
+    assert [event["passed"] for event in events(tools, "tests")] == [False]
 
 
 def test_every_experiment_event_says_what_is_proven_so_far(tools: InvestigationTools):
     """The dashboard names a commit from these events, before there is a report."""
     for ref in ("HEAD~1", "HEAD", "HEAD"):  # the last one comes from the cache
         assert "proven" not in tools.run_experiment(ref)  # the model gets the measurement, not the verdict
-    lines = (tools.ctx.run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
-    events = [event["data"] for event in map(json.loads, lines) if event["kind"] == "experiment"]
-    assert [event["proven"] for event in events] == [[], [head(tools.ctx)], [head(tools.ctx)]]
+    proven = [event["proven"] for event in events(tools, "experiment")]
+    assert proven == [[], [head(tools.ctx)], [head(tools.ctx)]]
 
 
 def test_the_ends_of_the_window_are_full_commits_whatever_the_model_sends(tools: InvestigationTools):
@@ -715,6 +990,13 @@ def test_a_message_to_the_team_carries_the_measurements(tools: InvestigationTool
     assert "0.5 → 0.9" in third and url in third and "not verified" not in third.lower()
 
 
+def test_tests_that_never_ran_are_not_called_failed(tools: InvestigationTools):
+    tools.ctx.project.test_command = PASS
+    start_fix(tools)
+    tools.notify("#ml-alerts", "x")
+    assert "Tests on this code: not run" in tools.ctx.record.notifications[0]["message"]
+
+
 # -- report ----------------------------------------------------------------------------------------------
 
 
@@ -782,6 +1064,23 @@ def test_a_recovery_that_is_not_complete_is_called_partial(tools: InvestigationT
     assert len(report.not_proven) == 1 and "partial" in report.not_proven[0] and "0.9" in report.not_proven[0]
 
 
+def test_the_report_says_what_the_recovered_value_is_compared_with(tools: InvestigationTools, tiny_repo):
+    """The nightly runs used another config, so 0.6 after 0.9 -> 0.7 can be a full recovery."""
+    good = commit_configs(tiny_repo, smoke=0.6)
+    bad = commit_configs(tiny_repo, smoke=0.4)
+    record_history(tiny_repo, **{good: 0.9, bad: 0.7})
+    tools.get_metric_history()
+    tools.run_experiment(good)
+    tools.run_experiment(bad)
+    branch = start_fix(tools, None)
+    tools.write_file("by_config.json", '{"smoke": 0.6, "note": 1}')
+    tools.run_experiment(branch)
+    tools.ctx.record.report = settle(tools, bad)
+    text = render_report_markdown(tools.ctx.record)
+    assert "| Baseline → regressed (metric history) | **0.9 → 0.7** |" in text
+    assert "**0.6** with config `smoke` (0.4 without the fix, 0.6 at the good commit)" in text
+
+
 def test_a_report_without_any_measurement_claims_nothing(tools: InvestigationTools):
     report = settle(tools, None)
     assert report.evidence == [] and report.files_changed == []
@@ -807,7 +1106,7 @@ def test_the_model_does_not_see_the_fields_it_cannot_fill():
     from strands.tools.structured_output import convert_pydantic_to_tool_spec
 
     schema = convert_pydantic_to_tool_spec(IncidentReport)["inputSchema"]["json"]
-    assert "not_proven" not in schema["properties"]
+    assert not {"not_proven", "recovery"} & set(schema["properties"])
     assert "culprit_commit" not in schema["required"]  # naming a commit must be optional
 
 
@@ -827,7 +1126,7 @@ def test_a_run_that_measures_nothing_ends_without_a_pull_request(tiny_repo, mana
 
     def invents(messages, tool_specs):
         if wants_report(tool_specs):
-            claim = draft(culprit_commit=head_sha).model_dump(exclude={"not_proven"})
+            claim = draft(culprit_commit=head_sha).model_dump(exclude={"not_proven", "recovery"})
             return AssistantTurn(None, [ToolCall("IncidentReport", claim)])
         steps = [
             ("start_fix", {}),
@@ -864,10 +1163,37 @@ def test_a_cause_outside_the_code_blames_no_commit(tiny_repo, manager):
     assert "outside the code" in record.report.not_proven[1] and "0.5" in record.report.not_proven[1]
 
 
+def test_the_history_counts_even_if_the_model_does_not_read_it(tiny_repo, manager, monkeypatch):
+    """It says 0.9 -> 0.5, so a fix that brings back a tenth of that is no recovery."""
+    good, bad = (gitutil.resolve_sha(tiny_repo, ref) for ref in ("HEAD~1", "HEAD"))
+    record_history(tiny_repo, **{good: 0.9, bad: 0.5})
+
+    def skips_the_history(messages, tool_specs):
+        if wants_report(tool_specs):
+            claim = draft().model_dump(exclude={"not_proven", "recovery"})
+            return AssistantTurn(None, [ToolCall("IncidentReport", claim)])
+        calls = observed_calls(messages)
+        steps = [
+            ToolCall("run_experiment", {"ref": "HEAD"}),
+            ToolCall("start_fix", {}),
+            ToolCall("write_file", {"path": "metrics.json", "content": '{"f1": 0.54}'}),
+            ToolCall("run_experiment", {"ref": "fix"}),
+            ToolCall("open_pull_request", {"title": "fix", "body": "trust me"}),
+        ]
+        return AssistantTurn(None, [steps[len(calls)]]) if len(calls) < len(steps) else AssistantTurn("done")
+
+    use_policy(monkeypatch, skips_the_history)
+    record = manager.start(manager.create_run(tiny_repo).run_id, background=False)
+    assert record.status == RunStatus.COMPLETED, record.error or record.status
+    assert record.pull_request is None and any(
+        good[:12] in c or "good value" in c for c in record.report.not_proven
+    )
+
+
 def test_the_human_sees_the_measurements_before_approving(tiny_repo, manager, monkeypatch):
     def measures(messages, tool_specs):
         if wants_report(tool_specs):
-            claim = draft().model_dump(exclude={"not_proven"})
+            claim = draft().model_dump(exclude={"not_proven", "recovery"})
             return AssistantTurn(None, [ToolCall("IncidentReport", claim)])
         calls = observed_calls(messages)
         steps = [
@@ -891,9 +1217,9 @@ def test_the_human_sees_the_measurements_before_approving(tiny_repo, manager, mo
 def test_records_from_before_this_check_still_load(tiny_ctx: InvestigationContext):
     InvestigationTools(tiny_ctx).run_experiment("HEAD")
     stored = json.loads((tiny_ctx.run_dir / "run.json").read_text(encoding="utf-8"))
-    for name in ("regression", "base_sha", "fix_edits", "fix_tests"):
+    for name in ("regression", "base_sha", "fix_tree", "fix_head", "fix_tests"):
         del stored[name]
-    for name in ("after_edits", "diverged"):
+    for name in ("tree", "diverged"):
         del stored["experiments"][0][name]
     record = RunRecord.model_validate(stored)
-    assert record.fix_edits == [] and record.experiments[0].metrics == {"f1": 0.5}
+    assert record.fix_tree is None and record.experiments[0].metrics == {"f1": 0.5}

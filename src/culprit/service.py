@@ -30,7 +30,7 @@ from culprit.adapters.slack import select_notifier
 from culprit.agents.investigator import build_agent
 from culprit.agents.prompts import KICKOFF_PROMPT, REPORT_PROMPT
 from culprit.context import InvestigationContext, load_project_config
-from culprit.evidence import settle_report
+from culprit.evidence import opened_pull_request, settle_report
 from culprit.models import (
     IncidentReport,
     PendingInterrupt,
@@ -502,6 +502,11 @@ class RunManager:
         tokens_before = (record.input_tokens, record.output_tokens)
         max_turns = max(0, ctx.settings.max_tool_calls) + TURN_MARGIN
         try:
+            if record.regression is None:
+                try:
+                    ctx.read_history()  # what counts as recovered does not depend on whether the model reads it
+                except Exception as exc:  # there is no history, or it is broken: the tool tells the model
+                    log.debug("run %s: no metric history: %s", record.run_id, exc)
             agent = build_agent(ctx)
             result = agent(agent_input, limits={"turns": max_turns})
             self._record_usage(ctx, result, tokens_before)
@@ -600,11 +605,9 @@ class RunManager:
         if ctx.record.status not in (RunStatus.COMPLETED, RunStatus.FAILED):
             return
         fix = ctx.fix_worktree
-        if fix and fix.exists() and ctx.record.pull_request is None:  # nothing has committed the edits yet
+        if fix and fix.exists() and opened_pull_request(ctx) is None:
             try:
-                ctx.keep_only_edits()
-                if gitutil.run_git(fix, "status", "--porcelain"):
-                    gitutil.commit_all(fix, "culprit: proposed fix (no pull request)")
+                ctx.commit_fix("culprit: proposed fix (no pull request)")
             except (gitutil.GitError, OSError, subprocess.TimeoutExpired) as exc:
                 log.warning("run %s: the proposed fix is not committed: %s", ctx.record.run_id, exc)
         if ctx.worktrees_dir.exists():
@@ -649,6 +652,8 @@ def render_report_markdown(record: RunRecord) -> str:
     gaps = "".join(f"- {reason}\n" for reason in report.not_proven)
     gaps = f"## Not proven\n\n{gaps}\n" if gaps else ""
     pr = report.pull_request or "not opened"
+    source = " (metric history)" if record.regression else ""  # often measured with another config
+    compared = f" {report.recovery}" if report.recovery else ""
     follow = "\n".join(f"- {f}" for f in report.follow_ups) or "- none"
     return f"""# {report.title}
 
@@ -657,8 +662,8 @@ def render_report_markdown(record: RunRecord) -> str:
 | Run | `{record.run_id}` |
 | Repository | `{record.repo_path}` |
 | Metric | `{report.metric}` |
-| Baseline → regressed | **{shown(report.baseline_value)} → {shown(report.regressed_value)}** |
-| Recovered (fix branch) | **{shown(report.recovered_value)}** |
+| Baseline → regressed{source} | **{shown(report.baseline_value)} → {shown(report.regressed_value)}** |
+| Recovered (fix branch) | **{shown(report.recovered_value)}**{compared} |
 | Culprit | {culprit} |
 | Confidence | {report.confidence} |
 | Pull request | {pr} |

@@ -239,9 +239,9 @@ def test_records_without_a_base_branch_still_load_and_open_a_pull_request(tiny_c
     tools.start_fix()
     verify_fix(tools)
     stored = json.loads((tiny_ctx.run_dir / "run.json").read_text(encoding="utf-8"))
-    for name in ("base_branch", "base_sha"):  # written by a version that did not know the fields
-        stored.pop(name, None)
-    tiny_ctx.record = RunRecord.model_validate_json(json.dumps(stored))
+    for name in ("base_branch", "base_sha", "fix_tree", "fix_head"):  # written before these fields existed
+        stored.pop(name)
+    tools = InvestigationTools(replace(tiny_ctx, record=RunRecord.model_validate_json(json.dumps(stored))))
     assert tools.open_pull_request("fix", "body").get("base") == "master"
 
 

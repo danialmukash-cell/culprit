@@ -13,9 +13,9 @@ import math
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,6 @@ from strands import tool
 from strands.types.tools import ToolContext
 
 from culprit import gitutil
-from culprit.adapters.metric_store import detect_regression
 from culprit.context import InvestigationContext
 from culprit.evidence import (
     WIP,
@@ -31,9 +30,10 @@ from culprit.evidence import (
     opened_pull_request,
     proven_commits,
     pull_request_refusal,
-    team_note,
+    recovery,
+    team_facts,
 )
-from culprit.models import ExperimentResult, RecordedRegression, TestRun
+from culprit.models import ExperimentResult, TestRun
 from culprit.procutil import run_command
 
 MAX_FILE_CHARS = 12_000
@@ -126,12 +126,9 @@ class InvestigationTools:
         """
         project = self.ctx.project
         try:
-            runs = self.ctx.metric_store.list_runs(branch=project.main_branch)
+            runs, window = self.ctx.read_history()
         except FileNotFoundError as exc:
             return {"error": str(exc)}
-        window = detect_regression(
-            runs, project.metric, project.higher_is_better, project.regression_threshold
-        )
         recent = runs[-limit:]
         payload: dict[str, Any] = {
             "metric": project.metric,
@@ -159,13 +156,6 @@ class InvestigationTools:
                 "regressed_value": window.regressed_value,
                 "delta": window.delta,
             }
-            self.ctx.record.regression = RecordedRegression(
-                last_good_commit=window.last_good_run.commit,
-                first_bad_commit=window.first_bad_run.commit,
-                baseline_value=window.baseline_value,
-                regressed_value=window.regressed_value,
-            )
-            self.ctx.save()
         else:
             payload["detected_regression"] = None
         self.ctx.emit(
@@ -252,24 +242,17 @@ class InvestigationTools:
     # ------------------------------------------------------------------------------------------
     # Act: experiments
     # ------------------------------------------------------------------------------------------
-    def _resolve_experiment_target(self, ref: str) -> tuple[Path, str, bool]:
-        """Return (working directory, sha, is_fix_branch) for a ref."""
+    def _resolve_experiment_target(self, ref: str) -> tuple[str, str | None]:
+        """Return (commit, tree) for a ref; the tree is None unless the ref is the fix branch."""
         record = self.ctx.record
-        fix_wt = self.ctx.fix_worktree
-        if fix_wt is not None and ref in {record.fix_branch, "fix", "fix-branch"}:
-            self.ctx.keep_only_edits()
-            return fix_wt, gitutil.resolve_sha(fix_wt, "HEAD") + WIP, True
-        sha = gitutil.resolve_sha(self.ctx.repo, ref)
-        wt = self.ctx.worktrees_dir / sha[:12]
-        if wt.exists() and not (wt / ".git").exists():  # half-created directory from an interrupted run
-            shutil.rmtree(wt, ignore_errors=True)
-            gitutil.prune_worktrees(self.ctx.repo)
-        gitutil.add_worktree(self.ctx.repo, wt, sha)
-        return wt, sha, False
+        if self.ctx.fix_worktree is not None and ref in {record.fix_branch, "fix", "fix-branch"}:
+            assert record.base_sha is not None
+            return record.base_sha, record.fix_tree
+        return gitutil.resolve_sha(self.ctx.repo, ref), None
 
     @tool
     def run_experiment(self, ref: str, config: str | None = None, note: str = "") -> dict:
-        """Check out a commit in an isolated worktree, run the project's training/evaluation command and return its metrics.
+        """Check out a commit in a fresh worktree, run the project's training/evaluation command and return its metrics.
 
         Results are cached per (commit, config). Pass the fix branch name as ``ref`` to evaluate
         the changes you made there with edit_file and write_file. This is the ground truth for deciding whether a
@@ -286,11 +269,12 @@ class InvestigationTools:
         if os.name == "nt" and re.search(r'["&|<>^%\x00-\x1f]', config):
             return {"error": f"config {config!r} contains characters that are not allowed in a config name"}
         try:
-            cwd, sha, is_fix = self._resolve_experiment_target(ref)
+            commit, tree = self._resolve_experiment_target(ref)
         except gitutil.GitError as exc:
             return {"error": str(exc)}
+        sha = commit + WIP if tree else commit
 
-        if not is_fix:
+        if not tree:
             for prior in self.ctx.record.experiments:
                 if prior.sha == sha and prior.config == config and prior.status == "ok":
                     cached = prior.model_copy(update={"cached": True, "note": note or prior.note})
@@ -302,7 +286,6 @@ class InvestigationTools:
                     self._emit_experiment(payload)
                     return payload
 
-        self.ctx.emit("experiment_start", {"ref": ref, "sha": sha[:12], "config": config, "note": note})
         # Metrics go outside the worktree so they never end up in the fix branch's commit.
         metrics_dir = self.ctx.run_dir / "metrics"
         metrics_dir.mkdir(exist_ok=True)
@@ -317,8 +300,15 @@ class InvestigationTools:
         diverged = False
         while attempts < 2 and metrics is None:
             attempts += 1
+            out_path.unlink(missing_ok=True)
             try:
-                proc = run_command(command, cwd, timeout, shim_parent=self.ctx.run_dir)
+                with gitutil.fresh_checkout(self.ctx.repo, self.ctx.worktrees_dir, commit, tree) as cwd:
+                    if attempts == 1:
+                        start = {"ref": ref, "sha": sha[:12], "config": config, "note": note}
+                        self.ctx.emit("experiment_start", start)
+                    proc = run_command(command, cwd, timeout, shim_parent=self.ctx.run_dir)
+            except gitutil.GitError as exc:
+                return {"error": str(exc)}
             except subprocess.TimeoutExpired:
                 last_error = f"timed out after {timeout}s"
                 continue
@@ -350,7 +340,7 @@ class InvestigationTools:
             note=note,
             stderr_tail="" if metrics is not None else last_error,
             diverged=diverged,
-            after_edits=len(self.ctx.record.fix_edits) if is_fix else 0,
+            tree=tree,
         )
         self.ctx.record.experiments.append(result)
         self.ctx.save()
@@ -363,7 +353,12 @@ class InvestigationTools:
         return payload
 
     def _emit_experiment(self, payload: dict[str, Any]) -> None:
-        self.ctx.emit("experiment", {**payload, "proven": proven_commits(self.ctx)})
+        self.ctx.emit("experiment", {**payload, "proven": proven_commits(self.ctx), **self._recovered()})
+
+    def _recovered(self) -> dict[str, Any]:
+        """Whether the fix counts as verified now, for the dashboard."""
+        found = recovery(self.ctx)
+        return {"recovered": found.model_dump() if found else None}
 
     @staticmethod
     def _parse_metrics(out_path: Path, stdout: str) -> dict[str, Any] | None:
@@ -408,7 +403,8 @@ class InvestigationTools:
             configured = "main_branch" in project.model_fields_set
             base = gitutil.resolve_base_branch(self.ctx.repo, project.main_branch, configured)
             gitutil.add_worktree(self.ctx.repo, wt, base, new_branch=branch)
-            record.base_sha = gitutil.resolve_sha(wt, "HEAD")
+            record.base_sha = record.fix_head = gitutil.resolve_sha(wt, "HEAD")
+            record.fix_tree = gitutil.run_git(wt, "write-tree")
         except gitutil.GitError as exc:
             return {"error": str(exc)}
         record.fix_branch, record.fix_worktree, record.base_branch = branch, str(wt), base
@@ -436,15 +432,19 @@ class InvestigationTools:
             return None, {"error": f"the pull request is open already: {opened['url']}. Finish and report."}
         return self._fix_path(path)
 
-    def _record_edit(self, target: Path) -> None:
-        """Stage the file. The index holds the fix: everything else in the worktree is a by-product of a run."""
+    def _record_edit(self, target: Path) -> dict | None:
+        """Add the file to the tree that is measured and delivered; an error if git cannot take it."""
         wt = self.ctx.fix_worktree
         assert wt is not None
         path = target.relative_to(wt.resolve()).as_posix()
-        # -f: also a file that git ignores
-        gitutil.run_git(wt, "--literal-pathspecs", "add", "-f", "--", path)
-        self.ctx.record.fix_edits.append(path)
+        try:
+            # -f: also a file that git ignores
+            gitutil.run_git(wt, "--literal-pathspecs", "add", "-f", "--", path)
+            self.ctx.record.fix_tree = gitutil.run_git(wt, "write-tree")
+        except gitutil.GitError as exc:
+            return {"error": f"this file cannot be part of the fix: {exc}"}
         self.ctx.save()
+        return None
 
     @tool
     def edit_file(self, path: str, old_text: str, new_text: str) -> dict:
@@ -494,7 +494,8 @@ class InvestigationTools:
         start, end = matches[0].span()
         newline = _newline(raw[start:end] if "\n" in old_text else raw)
         target.write_bytes((raw[:start] + new_text.replace("\n", newline) + raw[end:]).encode("utf-8"))
-        self._record_edit(target)
+        if err := self._record_edit(target):
+            return err
         diff = "".join(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
@@ -503,7 +504,7 @@ class InvestigationTools:
                 f"b/{path}",
             )
         )
-        self.ctx.emit("edit", {"path": path, "diff": diff})
+        self.ctx.emit("edit", {"path": path, "diff": diff, **self._recovered()})
         return {"path": path, "diff": diff, "branch": self.ctx.record.fix_branch}
 
     @tool
@@ -526,47 +527,50 @@ class InvestigationTools:
         if existed and _newline(target.read_bytes().decode("utf-8", errors="replace")) == "\r\n":
             text = content.replace("\r\n", "\n").replace("\n", "\r\n")
         target.write_bytes(text.encode("utf-8"))
-        self._record_edit(target)
-        self.ctx.emit("write", {"path": path, "created": not existed, "lines": content.count("\n") + 1})
+        if err := self._record_edit(target):
+            return err
+        written = {"path": path, "created": not existed, "lines": content.count("\n") + 1}
+        self.ctx.emit("write", {**written, **self._recovered()})
         return {"path": path, "created": not existed, "branch": self.ctx.record.fix_branch}
 
     @tool
     def run_tests(self) -> dict:
-        """Run the project's test command on the fix branch and return pass/fail with the output tail."""
-        project = self.ctx.project
+        """Run the project's test command on the fix branch and return pass/fail with the output tail.
+
+        The tests run in a fresh checkout: files that experiments produced are not there.
+        """
+        project, record = self.ctx.project, self.ctx.record
         if not project.test_command:
             return {"error": "the project has no test_command configured"}
-        cwd = self.ctx.fix_worktree or self.ctx.repo
+        tree = record.fix_tree
+        if tree:
+            checkout = gitutil.fresh_checkout(
+                self.ctx.repo, self.ctx.worktrees_dir, record.base_sha or "", tree
+            )
+        else:
+            checkout = nullcontext(self.ctx.repo)
+        timeout = min(project.experiment_timeout_s, 900)
         started = time.time()
         try:
-            self.ctx.keep_only_edits()
-            proc = run_command(
-                project.test_command,
-                cwd,
-                min(project.experiment_timeout_s, 900),
-                shim_parent=self.ctx.run_dir,
-            )
+            with checkout as cwd:
+                proc = run_command(project.test_command, cwd, timeout, shim_parent=self.ctx.run_dir)
+            result = {
+                "passed": proc.returncode == 0,
+                "exit_code": proc.returncode,
+                "output_tail": _tail((proc.stdout or "") + "\n" + (proc.stderr or ""), lines=40, chars=3500),
+            }
         except gitutil.GitError as exc:
             return {"error": str(exc)}
         except subprocess.TimeoutExpired:
-            self._record_tests(passed=False)
-            return {"passed": False, "error": "tests timed out"}
-        self._record_tests(passed=proc.returncode == 0)
-        output = _tail((proc.stdout or "") + "\n" + (proc.stderr or ""), lines=40, chars=3500)
-        result = {
-            "passed": proc.returncode == 0,
-            "exit_code": proc.returncode,
-            "duration_s": round(time.time() - started, 2),
-            "output_tail": output,
-        }
+            result = {"passed": False, "output_tail": f"tests timed out after {timeout}s"}
+        result["duration_s"] = round(time.time() - started, 2)
+        if tree:  # a run on the main checkout says nothing about the fix
+            record.fix_tests = TestRun(passed=result["passed"], tree=tree)
+            self.ctx.save()
+            if not result["passed"]:
+                result["note"] = "They ran in a fresh checkout, without the files that experiments produce."
         self.ctx.emit("tests", result)
         return result
-
-    def _record_tests(self, passed: bool) -> None:
-        if self.ctx.fix_worktree is None:  # a run on the main checkout says nothing about the fix
-            return
-        self.ctx.record.fix_tests = TestRun(passed=passed, after_edits=len(self.ctx.record.fix_edits))
-        self.ctx.save()
 
     # ------------------------------------------------------------------------------------------
     # Deliver (consequential actions — guarded by the approval hook)
@@ -588,14 +592,11 @@ class InvestigationTools:
         if refusal := pull_request_refusal(self.ctx):
             return {"error": refusal}
         record = self.ctx.record
-        wt = self.ctx.fix_worktree
-        assert record.fix_branch is not None and wt is not None
+        assert record.fix_branch is not None
         # The facts come first: an unclosed comment or code block in the model's text would hide them.
         body = f"{measured_section(self.ctx)}\n## Written by the model\n\n{body}"
         try:
-            self.ctx.keep_only_edits()
-            if gitutil.run_git(wt, "status", "--porcelain"):
-                gitutil.commit_all(wt, title)
+            self.ctx.commit_fix(title)
         except gitutil.GitError as exc:
             return {"error": f"could not commit fix: {exc}"}
         try:
@@ -635,7 +636,7 @@ class InvestigationTools:
             channel: Channel name, e.g. "#ml-alerts".
             message: Plain-text message (keep it under ~600 characters).
         """
-        message = f"{message}\n\n{team_note(self.ctx)}"
+        message = "\n- ".join([f"{message}\n\nMeasured by Culprit:", *team_facts(self.ctx)])
         try:
             result = self.ctx.notifier.send(channel, message)
         except Exception as exc:

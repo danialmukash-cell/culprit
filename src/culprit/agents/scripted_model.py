@@ -425,7 +425,7 @@ class GoldenPathPolicy:
             f"robustness the refactor was after). Fast-config `{self.metric}` recovers to **{fixed_v}**.\n\n"
             f"## Guard\n\n"
             f"`tests/test_encoding_consistency.py` asserts that categorical encoding is independent of row order and of the split.\n\n"
-            f"---\n*Opened by Culprit after human approval.*"
+            f"---\n*Opened by Culprit.*"
         )
 
     def _report(self, calls: list[ObservedCall]) -> AssistantTurn:

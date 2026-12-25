@@ -143,6 +143,82 @@ def test_text_from_outside_is_printed_as_it_is(capsys, monkeypatch, kind, data):
     assert "[/build/train.mk:12: train]" in capsys.readouterr().out
 
 
+@pytest.fixture
+def wide(monkeypatch):
+    """The CLI on a terminal that does not wrap the lines."""
+    from rich.console import Console
+
+    from culprit import cli
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    return cli
+
+
+def pending(**reason):
+    from culprit.models import PendingInterrupt
+
+    return [PendingInterrupt(id="1", name="x", reason=reason)]
+
+
+def test_the_approval_question_shows_the_text_that_will_be_published(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "confirm", lambda *a, **k: True)
+    reason = {
+        "tool": "open_pull_request",
+        "summary": "Open pull request: fix: [churn] encoder",
+        "input": {"body": f"`df[cols]` {TEXT}"},
+        "measured": ["Files changed: a[b].py"],
+    }
+    assert wide._ask_decision(pending(**reason))["decision"] == "approve"
+    shown = capsys.readouterr().out
+    for text in ("fix: [churn] encoder", "`df[cols]`", "[/build/train.mk:12: train]", "a[b].py"):
+        assert text in shown
+
+
+def test_the_approval_question_for_a_message_shows_the_whole_message(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "confirm", lambda *a, **k: True)
+    reason = {"tool": "notify", "summary": "Notify #ml", "input": {"message": "long " * 40 + "end"}}
+    wide._ask_decision(pending(**reason, measured=["Pull request: not opened"]))
+    shown = capsys.readouterr().out
+    assert "end" in shown and "Pull request: not opened" in shown
+
+
+def test_an_answer_to_a_question_is_plain_text(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "prompt", lambda *a, **k: "revert it")
+    assert wide._ask_decision(pending(question=TEXT)) == "revert it"
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.AWAITING_HUMAN])
+def test_the_error_of_a_run_is_printed_as_it_is(wide, capsys, status):
+    import typer
+
+    from culprit.models import RunRecord
+
+    with pytest.raises(typer.Exit):
+        wide._finish(RunRecord(run_id="r", repo_path="x", metric="f1", status=status, error=TEXT))
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+def test_show_prints_the_error_of_a_run_without_a_report(manager, repo):
+    record = manager.create_run(repo)
+    record.status, record.error = RunStatus.FAILED, TEXT
+    manager._write_record(record)
+    result = CliRunner().invoke(app, ["show", record.run_id])
+    assert result.exit_code == 0 and "[/build/train.mk:12: train]" in result.output.replace("\n", " ")
+
+
+def test_the_summary_says_what_the_recovered_value_is_compared_with(wide, capsys):
+    from culprit.models import TraceEvent
+
+    report = {
+        "title": "t", "metric": "f1", "baseline_value": 0.9, "regressed_value": 0.7, "recovered_value": 0.6,
+        "culprit_commit": None, "root_cause": "x", "fix_summary": "x", "confidence": "low",
+        "recovery": {"value": 0.6, "config": "smoke", "without_fix": 0.4, "good": 0.6},
+    }  # fmt: skip
+    wide._render(TraceEvent(seq=1, kind="report", data={"report": report}))
+    assert "0.6 with config `smoke` (0.4 without the fix, 0.6 at the good commit)" in capsys.readouterr().out
+
+
 def test_show_prints_the_report_as_it_is(manager, repo, monkeypatch):
     monkeypatch.setattr(RunManager, "report_markdown", lambda self, run_id: f"# {TEXT}")
     result = CliRunner().invoke(app, ["show", "some-run"])
@@ -185,4 +261,4 @@ def test_clean_when_the_target_repository_is_gone(manager: RunManager, repo, tmp
     assert Path(record.fix_worktree).exists()
     result = CliRunner().invoke(app, ["clean", record.run_id, "--force", "--delete-branch"])
     assert result.exit_code == 0, result.exception
-    assert "removed 2 worktree" in result.output and not Path(record.fix_worktree).exists()
+    assert "removed 1 worktree" in result.output and not Path(record.fix_worktree).exists()

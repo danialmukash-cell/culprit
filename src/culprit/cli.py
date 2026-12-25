@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from culprit.models import RunStatus, TraceEvent
+from culprit.models import Recovery, RunStatus, TraceEvent
 from culprit.settings import get_settings
 
 app = typer.Typer(
@@ -102,11 +102,10 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
             "n/a" if r.get(k) is None else r[k]
             for k in ("baseline_value", "regressed_value", "recovered_value")
         )
+        compared = Recovery.model_validate(r["recovery"]) if r.get("recovery") else ""
         table = Table.grid(padding=(0, 2))
-        table.add_row(
-            "Metric",
-            f"{r['metric']}: {before} → {after} → fixed {fixed}",
-        )
+        table.add_row("Metric", f"{r['metric']}: {before} → {after}")
+        table.add_row("With the fix", escape(f"{fixed} {compared}"))
         culprit = f"{r['culprit_commit']} — {r['culprit_subject']}" if r["culprit_commit"] else "not proven"
         table.add_row("Culprit", escape(culprit))
         for reason in r.get("not_proven", []):
@@ -135,22 +134,26 @@ def _follow(mgr, run_id: str, after_seq: int, verbose: bool) -> int:
     return last
 
 
-def _ask_decision(pending) -> dict[str, Any]:
+def _ask_decision(pending) -> dict[str, Any] | str:
     for intr in pending:
         reason = intr.reason or {}
         if isinstance(reason, dict) and "question" in reason:
-            console.print(Panel(reason["question"], title="Culprit asks", border_style="yellow"))
-            answer = typer.prompt("Your answer")
-            return {"decision": answer, "comment": answer}
+            console.print(Panel(escape(reason["question"]), title="Culprit asks", border_style="yellow"))
+            return typer.prompt("Your answer")
         summary = reason.get("summary") if isinstance(reason, dict) else str(reason)
         body = ""
         if isinstance(reason, dict):
-            body = str(reason.get("input", {}).get("body", ""))[:1500]
+            given = reason.get("input", {})
+            body = str(given.get("body") or given.get("message") or "")[:1500]
             if reason.get("measured"):
-                facts = "\n".join(f"- {escape(line)}" for line in reason["measured"])
+                facts = "\n".join(f"- {line}" for line in reason["measured"])
                 body = f"Measured by Culprit:\n{facts}\n\nWritten by the model:\n{body}"
         console.print(
-            Panel(f"[bold]{summary}[/]\n\n{body}", title="Approval required", border_style="yellow")
+            Panel(
+                f"[bold]{escape(str(summary))}[/]\n\n{escape(body)}",
+                title="Approval required",
+                border_style="yellow",
+            )
         )
     approve = typer.confirm("Approve?", default=True)
     comment = "" if approve else typer.prompt("Reason (optional)", default="", show_default=False)
@@ -352,10 +355,10 @@ def _finish(record) -> None:
             f"\n[bold green]✔ completed[/] report: {Path(get_settings().runs_dir) / record.run_id / 'report.md'}"
         )
     elif record.status == RunStatus.FAILED:
-        console.print(f"\n[bold red]✘ failed[/] {record.error}")
+        console.print(f"\n[bold red]✘ failed[/] {escape(record.error or '')}")
         raise typer.Exit(code=1)
     elif record.error:
-        console.print(f"\n[bold red]✘ the answer was not delivered, answer again:[/] {record.error}")
+        console.print(f"\n[bold red]✘ the answer was not delivered, answer again:[/] {escape(record.error)}")
         raise typer.Exit(code=1)
     else:
         console.print(f"\nstatus: {record.status.value}")
@@ -433,7 +436,7 @@ def watch(
         )
         raise typer.Exit(code=3)
     if outcome.get("run_status") == "failed":
-        console.print(f"[red]run failed:[/] {outcome.get('error')}")
+        console.print(f"[red]run failed:[/] {escape(str(outcome.get('error')))}")
         raise typer.Exit(code=1)
     console.print(f"[green]✔ completed[/] see runs/{outcome['run_id']}/report.md")
 
@@ -603,7 +606,7 @@ def show(run_id: str = typer.Argument(...)):
         console.print(md, markup=False)
     else:
         record = mgr.get(run_id)
-        console.print(f"run {run_id}: {record.status.value} {record.error or ''}")
+        console.print(f"run {run_id}: {record.status.value} {record.error or ''}", markup=False)
 
 
 @app.command()

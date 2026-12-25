@@ -1,12 +1,15 @@
 """What the run's own measurements prove.
 
-The model proposes; this module decides. It reads only what the tools recorded (experiments, edits, test
-runs), so a pull request, a named commit or a number in the report never rests on the model's word:
+The model proposes; this module decides. It reads only what the tools recorded (experiments, test runs, the
+git tree each of them ran on), so a pull request, a named commit or a number in the report never rests on the
+model's word:
 
-* a pull request needs a fix that was measured after its last edit, is better than the code it started from
-  by at least the project's threshold, is closer to the good value than to that code, and passes the tests;
+* a pull request holds exactly the files that were measured, and tests that were added since. They are better
+  than the code they started from by at least the project's threshold, closer to the good value than to that
+  code, and pass the tests;
 * a commit is named only if it and all its parents were measured with the same config, the metric got worse by
-  at least the threshold, and it lies between the last good and the first bad run of the history.
+  at least the threshold and was not good again later, it lies between the last good and the first bad run of
+  the history, and it is the only such commit.
 
 The threshold is the project's own ``regression_threshold``. One run per commit is not statistics: a metric
 that is noisier than the threshold can still mislead.
@@ -21,11 +24,11 @@ from pathlib import PurePosixPath
 from culprit import gitutil
 from culprit.adapters.metric_store import is_worse
 from culprit.context import InvestigationContext
-from culprit.models import EvidenceItem, ExperimentResult, IncidentReport
+from culprit.models import EvidenceItem, ExperimentResult, IncidentReport, Recovery
 
 NO_COMMIT = "No commit is proven by the measurements."
 WIP = "+wip"  # marks an experiment on the fix branch, whose changes are not committed yet
-# Python tests do not change what an experiment measures, so adding one does not outdate a measurement.
+# A test that was added after an experiment cannot have changed its result.
 TEST_FILE = re.compile(r"(^|/)tests?/(.*/)?[^/]+\.py$|(^|/)(test_[^/]*|[^/]*_test|conftest)\.py$")
 
 
@@ -110,10 +113,30 @@ def _in_window(ctx: InvestigationContext, sha: str) -> bool:
     return sha in gitutil.run_git(ctx.repo, "rev-list", f"{good}..{bad}").split()
 
 
+def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
+    """A later commit of the window that measures as well as the code before the drop: something else broke it since."""
+    window = ctx.record.regression
+    bad = _sha(ctx, window.first_bad_commit) if window else None
+    if bad is None:
+        return None
+    later = gitutil.run_git(ctx.repo, "rev-list", "--ancestry-path", f"{sha}..{bad}").split()
+    for config in _configs(ctx):
+        if drop := _drop(ctx, sha, config):
+            for commit in later:
+                value = _measured(ctx, commit, config)
+                if value is not None and not _worse(ctx, drop[0], value):
+                    return commit
+    return None
+
+
 def proven_commits(ctx: InvestigationContext) -> list[str]:
-    """Commits whose own measurement is worse than that of every parent."""
+    """Commits whose own measurement is worse than that of every parent, and that nothing has repaired since."""
     measured = dict.fromkeys(e.sha for e in ctx.record.experiments if not e.sha.endswith(WIP))
-    return [sha for sha in measured if _first_drop(ctx, sha) and _in_window(ctx, sha)]
+    return [
+        sha
+        for sha in measured
+        if _first_drop(ctx, sha) and _in_window(ctx, sha) and not _good_again(ctx, sha)
+    ]
 
 
 def _subject(ctx: InvestigationContext, sha: str) -> str:
@@ -121,14 +144,15 @@ def _subject(ctx: InvestigationContext, sha: str) -> str:
 
 
 def commit_problem(ctx: InvestigationContext, ref: str) -> str | None:
-    """Why the measurements do not single out this commit, or None if they do."""
+    """Why the measurements do not show that this commit made the metric worse, or None if they do."""
     sha = _sha(ctx, ref)
     if sha is None:
         return "it is not a commit of this repository"
     if not _in_window(ctx, sha):
         return "it is not among the commits between the last good and the first bad run"
     if _first_drop(ctx, sha):
-        return None
+        good = _good_again(ctx, sha)
+        return f"`{ctx.project.metric}` was good again at `{good[:7]}`, a later commit" if good else None
     parents = _parents(ctx, sha)
     if not parents:
         return "it has no parent to compare it with"
@@ -177,29 +201,22 @@ def _good_and_bad(ctx: InvestigationContext, config: str) -> tuple[float | None,
     return good, bad
 
 
-def _is_test(ctx: InvestigationContext, path: str) -> bool:
-    """A new file with the name of a test, or an existing one that holds tests: train_test.py may be model code."""
-    if not TEST_FILE.search(path):
-        return False
-    base = ctx.record.base_sha
-    before = gitutil.run_git(ctx.repo, "show", f"{base}:{path}", check=False) if base else ""
-    return not before or "def test" in before
-
-
-def _changed_code(ctx: InvestigationContext, after_edits: int) -> list[str]:
-    edited = set(ctx.record.fix_edits[after_edits:])
-    return sorted(path for path in edited if not _is_test(ctx, path))
+def _changed_since(ctx: InvestigationContext, tree: str) -> list[str]:
+    """Files of the fix that differ from what an experiment ran on, except tests that were added since."""
+    assert ctx.record.fix_tree is not None
+    changes = gitutil.changed_paths(ctx.repo, tree, ctx.record.fix_tree)
+    return [path for status, path in changes if not (status == "A" and TEST_FILE.search(path))]
 
 
 def _final_runs(ctx: InvestigationContext) -> list[ExperimentResult]:
-    """One experiment per config that ran the fix branch as it is now.
+    """One experiment per config that ran the code of the fix as it is now.
 
     A crash counts until a later run works. Of several measurements the worst counts: running a noisy experiment
     until it passes proves nothing.
     """
     runs: dict[str, list[ExperimentResult]] = {}
     for e in ctx.record.experiments:
-        if e.sha.endswith(WIP) and e.after_edits is not None and not _changed_code(ctx, e.after_edits):
+        if e.tree and not _changed_since(ctx, e.tree):
             runs.setdefault(e.config, []).append(e)
     sign = 1 if ctx.project.higher_is_better else -1
 
@@ -210,32 +227,33 @@ def _final_runs(ctx: InvestigationContext) -> list[ExperimentResult]:
     return [same[-1] if _value(ctx, same[-1]) is None else min(same, key=rank) for same in runs.values()]
 
 
-def _base(ctx: InvestigationContext, run: ExperimentResult) -> str:
-    return ctx.record.base_sha or run.sha.removesuffix(WIP)  # older records do not hold the base
-
-
 def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[str, str] | None]:
     """(the experiment that shows that the fix works, None) or
     (None, (why nothing shows it, what the model can do about it))"""
     record, metric = ctx.record, ctx.project.metric
     again = f'Call run_experiment(ref="{record.fix_branch}").'
+    base_ref = record.base_sha
+    assert base_ref is not None
     ran = [e for e in record.experiments if e.sha.endswith(WIP)]
     if not ran:
-        base = f' Compare it with run_experiment(ref="{record.base_sha[:12]}").' if record.base_sha else ""
-        return None, ("The fix was never measured.", again + base)
+        compare = f' Compare it with run_experiment(ref="{base_ref[:12]}").'
+        return None, ("The fix was never measured.", again + compare)
     runs = _final_runs(ctx)
     if not runs:
-        if ran[-1].after_edits is None:
+        if ran[-1].tree is None:
             return None, ("It is not known which code the fix was measured with.", again)
-        changed = ", ".join(_changed_code(ctx, ran[-1].after_edits))
+        changed = ", ".join(_changed_since(ctx, ran[-1].tree))
         return None, (f"The fix changed after it was measured ({changed}).", again)
 
+    window = record.regression
+    good_ref = window.last_good_commit[:12] if window else "<a commit where the metric was fine>"
     accepted, missing = None, None
     for run in runs:
-        config, base_ref = run.config, _base(ctx, run)
+        config = run.config
         fixed, base = _value(ctx, run), _measured(ctx, base_ref, config)
         good, _ = _good_and_bad(ctx, config)
         without_fix = f'run_experiment(ref="{base_ref[:12]}", config="{config}")'
+        good_run = f'run_experiment(ref="{good_ref}", config="{config}")'
         if _failed(ctx, base_ref, config):
             if fixed is None:  # the config itself does not work: it says nothing about the fix
                 missing = f"Config `{config}` fails with and without the fix.", "Use a config that runs."
@@ -253,6 +271,8 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
                 f"{measures}, but the code without the fix was not measured with that config.",
                 f"Call {without_fix}.",
             )
+            if good is not None and _worse(ctx, good, fixed):  # leaving out the comparison must not help
+                return None, missing
             continue
         if good is not None and not _worse(ctx, good, base) and not _worse(ctx, base, fixed):
             missing = (
@@ -263,13 +283,14 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
             )
             continue
         if not _worse(ctx, fixed, base):
-            return None, (f"{measures} and {_shown(base)} without it: not better by {_threshold(ctx)}.", "")
-        if good is None and (record.regression or math.isnan(base)):
-            window = record.regression
-            ref = window.last_good_commit[:12] if window else "<a commit where the metric was fine>"
+            unknown = window and good is None
+            advice = f"If this config does not show the regression, prove it: {good_run}." if unknown else ""
+            why = f"{measures} and {_shown(base)} without it: not better by {_threshold(ctx)}."
+            return None, (why, advice)
+        if good is None and (window or math.isnan(base)):
             missing = (
                 f"{measures}, but it is not known what a good value is with that config.",
-                f'Call run_experiment(ref="{ref}", config="{config}").',
+                f"Call {good_run}.",
             )
             continue
         if good is not None and (
@@ -281,16 +302,33 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
     return (accepted, None) if accepted else (None, missing)
 
 
-def _tests_problem(ctx: InvestigationContext) -> tuple[str, str] | None:
-    if not ctx.project.test_command:
+def recovery(ctx: InvestigationContext) -> Recovery | None:
+    """The experiment that shows that the fix works, if there is one."""
+    run = _judge(ctx)[0] if _changed_files(ctx) else None
+    if run is None:
         return None
+    return Recovery(
+        value=_value(ctx, run),
+        config=run.config,
+        without_fix=_measured(ctx, ctx.record.base_sha, run.config),
+        good=_good_and_bad(ctx, run.config)[0],
+    )
+
+
+def _tests(ctx: InvestigationContext) -> str:
     tests = ctx.record.fix_tests
-    if tests is None or tests.after_edits != len(ctx.record.fix_edits):
-        return "The project's tests did not run on the final code.", "Call run_tests."
-    if tests.passed:
+    if tests is None or tests.tree != ctx.record.fix_tree:
+        return "not run"
+    return "passed" if tests.passed else "failed"
+
+
+def _tests_problem(ctx: InvestigationContext) -> tuple[str, str] | None:
+    if not ctx.project.test_command or (result := _tests(ctx)) == "passed":
         return None
+    if result == "not run":
+        return "The project's tests did not run on the final code.", "Call run_tests."
     return (
-        "The project's tests failed on the fix branch.",
+        "The project's tests failed on the fix branch, in a fresh checkout.",
         "Fix the code, not the tests. If they fail without the fix too, leave them alone and report that.",
     )
 
@@ -312,10 +350,10 @@ def pull_request_refusal(ctx: InvestigationContext) -> str | None:
         return "no fix branch: call start_fix and make changes first"
     if opened := opened_pull_request(ctx):
         return f"the pull request is open already: {opened['url']}. Finish and report."
-    # Older records do not hold the base; the tool compares the branches itself before it opens anything.
-    untouched = record.base_sha and gitutil.resolve_sha(worktree, "HEAD") == record.base_sha
-    if untouched and not gitutil.run_git(worktree, "status", "--porcelain"):
+    if not _changed_files(ctx):
         return "the fix branch has no changes compared to the main branch; make and verify a fix first"
+    if ctx.fix_branch_moved():
+        return f"{record.fix_branch} was changed outside this run, and that code was not measured. Finish and report."
     if problems := fix_problems(ctx):
         steps = " ".join(f"{reason} {advice}".strip() for reason, advice in problems)
         return (
@@ -330,19 +368,17 @@ def pull_request_refusal(ctx: InvestigationContext) -> str | None:
 
 def _changed_files(ctx: InvestigationContext) -> list[str]:
     """What a pull request holds: the difference between the fix and the commit it started from."""
-    record, worktree = ctx.record, ctx.fix_worktree
-    if not record.base_sha or worktree is None or not worktree.exists():
-        return sorted(set(record.fix_edits))
-    names = gitutil.run_git(
-        worktree, "diff", "--cached", "--name-only", "--no-renames", "-z", record.base_sha
-    )
-    return [name for name in names.split("\0") if name]
+    record = ctx.record
+    if not record.fix_tree:
+        return []
+    return [path for _, path in gitutil.changed_paths(ctx.repo, record.base_sha, record.fix_tree)]
 
 
 def measured_lines(ctx: InvestigationContext) -> list[str]:
     """The facts behind a pull request, for the person who decides on it."""
-    metric, lines = ctx.project.metric, []
-    files, runs = _changed_files(ctx), _final_runs(ctx)
+    metric, lines, base = ctx.project.metric, [], ctx.record.base_sha
+    files = _changed_files(ctx)
+    runs = _final_runs(ctx) if files else []
 
     def shown(value: float | None, ref: str, config: str) -> str:
         return (
@@ -350,7 +386,7 @@ def measured_lines(ctx: InvestigationContext) -> list[str]:
         )
 
     for run in runs:
-        config, base = run.config, _base(ctx, run)
+        config = run.config
         good, _ = _good_and_bad(ctx, config)
         lines.append(
             f"The fix: `{metric}` {shown(_measured(ctx, base, config), base, config)} → "
@@ -359,17 +395,21 @@ def measured_lines(ctx: InvestigationContext) -> list[str]:
         )
     if files:
         lines.append(f"Files changed: {', '.join(files)}")
-    if (files or runs) and ctx.project.test_command:
-        lines.append(f"Tests on this code: {'not passed' if _tests_problem(ctx) else 'passed'}")
-    elif files or runs:
-        lines.append("Tests: not run, the project has no test command")
+        has_tests = ctx.project.test_command
+        lines.append(
+            f"Tests on this code: {_tests(ctx) if has_tests else 'not run, the project has no test command'}"
+        )
     proven = proven_commits(ctx)
     for sha in proven:
         before, after = _first_drop(ctx, sha)
         lines.append(
             f"Commit `{sha[:7]}` ({_subject(ctx, sha)}): `{metric}` {_shown(before)} → {_shown(after)}"
         )
-    return lines if proven else [*lines, f"{NO_COMMIT} Any commit named elsewhere is a guess."]
+    if not proven:
+        lines.append(f"{NO_COMMIT} Any commit named elsewhere is a guess.")
+    elif len(proven) > 1:
+        lines.append("More than one commit made the metric worse, so none is singled out.")
+    return lines
 
 
 def measured_section(ctx: InvestigationContext) -> str:
@@ -377,13 +417,12 @@ def measured_section(ctx: InvestigationContext) -> str:
     return f"## Measured by Culprit\n\nTaken from the recorded runs, not written by the model.\n\n{facts}\n"
 
 
-def team_note(ctx: InvestigationContext) -> str:
+def team_facts(ctx: InvestigationContext) -> list[str]:
     """What the run recorded, for a message whose text the model wrote."""
     lines, opened = measured_lines(ctx), opened_pull_request(ctx)
     if _changed_files(ctx):
         lines += [f"The fix is not verified: {reason}" for reason, _ in fix_problems(ctx)]
-    lines.append(f"Pull request: {opened['url'] if opened else 'not opened'}")
-    return "\n- ".join(["Measured by Culprit:", *lines])
+    return [*lines, f"Pull request: {opened['url'] if opened else 'not opened'}"]
 
 
 def _evidence(ctx: InvestigationContext) -> list[EvidenceItem]:
@@ -409,12 +448,14 @@ def _evidence(ctx: InvestigationContext) -> list[EvidenceItem]:
 
 def _name_commit(ctx: InvestigationContext, suggested: str | None) -> tuple[str | None, str | None]:
     """(the commit that the measurements single out, why it is not simply the one that the model suggested)"""
-    ref = next(iter((suggested or "").split()), None)  # "abc1234 (its subject)" means abc1234
+    proven, said = proven_commits(ctx), (suggested or "").strip()
+    sha = re.search(r"\b[0-9a-f]{7,40}\b", said)  # "commit abc1234: its subject" means abc1234
+    ref = sha.group() if sha else next(iter(said.split()), None)
     problem = commit_problem(ctx, ref) if ref else None
-    if ref and not problem:
-        return _sha(ctx, ref), None
-    doubt = f"The model suggested `{suggested}`, but {problem}." if ref else "The model named no commit."
-    proven = proven_commits(ctx)
+    if ref and not problem and len(proven) == 1:
+        return proven[0], None
+    doubt = f"The model suggested `{said}`" if ref else "The model named no commit"
+    doubt += f", but {problem}." if problem else "."
     if not proven:
         return None, f"{NO_COMMIT} {doubt}"
     commits = " and ".join(f"`{sha[:7]}`" for sha in proven)
@@ -432,20 +473,15 @@ def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentR
     subject = _subject(ctx, sha) if sha else None
     before, after = (_first_drop(ctx, sha) if sha else None) or (None, None)
 
-    files, fix_summary, recovered = _changed_files(ctx), draft.fix_summary, None
+    files, fix_summary, recovered = _changed_files(ctx), draft.fix_summary, recovery(ctx)
     if not files:
         fix_summary = f"No files were changed. {fix_summary}"
     else:
         if problems := fix_problems(ctx):
             not_proven += [reason for reason, _ in problems]
             fix_summary = f"Not verified: {fix_summary}"
-        if run := _judge(ctx)[0]:
-            recovered, (good, _) = _value(ctx, run), _good_and_bad(ctx, run.config)
-            if good is not None and _worse(ctx, good, recovered):
-                not_proven.append(
-                    f"The recovery is partial: `{metric}` is {_shown(recovered)} with the fix and {_shown(good)} "
-                    "at the good commit."
-                )
+        if recovered and recovered.good is not None and _worse(ctx, recovered.good, recovered.value):
+            not_proven.append(f"The recovery is partial: `{metric}` is {recovered.value} {recovered}.")
 
     cause = f" caused by {sha[:7]}: {subject}" if sha else ": no commit is singled out"
     # "tests/test_x.py::test_order" is a test in tests/test_x.py
@@ -456,7 +492,8 @@ def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentR
             "metric": metric,
             "baseline_value": window.baseline_value if window else before,
             "regressed_value": window.regressed_value if window else after,
-            "recovered_value": recovered,
+            "recovered_value": recovered.value if recovered else None,
+            "recovery": recovered,
             "culprit_commit": sha[:7] if sha else None,
             "culprit_subject": subject,
             "root_cause": f"Not proven by measurements: {draft.root_cause}" if doubt else draft.root_cause,

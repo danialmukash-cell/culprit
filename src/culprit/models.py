@@ -88,8 +88,7 @@ class ExperimentResult(BaseModel):
     note: str = ""
     stderr_tail: str = ""
     diverged: bool = False  # the run finished, but the tracked metric is NaN or infinite
-    # On the fix branch: how many of the run's edits this experiment includes. None in older records.
-    after_edits: int | None = None
+    tree: str | None = None  # on the fix branch: the git tree that was measured. None in older records
     started_at: str = Field(default_factory=utcnow_iso)
 
     @field_validator("metrics", mode="before")
@@ -107,7 +106,7 @@ class TestRun(BaseModel):
     __test__ = False  # not a pytest class
 
     passed: bool
-    after_edits: int
+    tree: str  # the git tree that was tested
 
 
 # ------------------------------------------------------------------------------------------------
@@ -135,6 +134,21 @@ class EvidenceItem(BaseModel):
     )
     verdict: Literal["good", "bad", "fixed", "unclear"]
     config: SkipJsonSchema[str] = ""
+
+
+class Recovery(BaseModel):
+    """The experiment that shows that the fix works, and what it was compared with (all with one config)."""
+
+    value: float
+    config: str
+    without_fix: FiniteOrNone = None  # None: the code did not run without the fix, or gave no finite number
+    good: FiniteOrNone = None  # None: not known
+
+    def __str__(self) -> str:
+        """What to print after the value. Nightly runs may use another config, so it needs its own yardstick."""
+        without = "failed" if self.without_fix is None else self.without_fix
+        good = "" if self.good is None else f", {self.good} at the good commit"
+        return f"with config `{self.config}` ({without} without the fix{good})"
 
 
 class IncidentReport(BaseModel):
@@ -174,8 +188,9 @@ class IncidentReport(BaseModel):
     follow_ups: list[str] = Field(
         default_factory=list, description="Recommended follow-up actions for the team"
     )
-    # Filled in by the code, so the model does not get to see it.
+    # Filled in by the code, so the model does not get to see them.
     not_proven: SkipJsonSchema[list[str]] = Field(default_factory=list)
+    recovery: SkipJsonSchema[Recovery | None] = None
 
 
 # ------------------------------------------------------------------------------------------------
@@ -226,7 +241,8 @@ class RunRecord(BaseModel):
     fix_worktree: str | None = None
     base_branch: str | None = None  # what the fix branch was created from
     base_sha: str | None = None
-    fix_edits: list[str] = Field(default_factory=list)  # files changed on the fix branch, one entry per edit
+    fix_tree: str | None = None  # the files of the fix (a git tree): base_sha plus the recorded edits
+    fix_head: str | None = None  # the commit that this run left the fix branch at
     fix_tests: TestRun | None = None
     pending_interrupts: list[PendingInterrupt] = Field(default_factory=list)
     human_responses: list[dict[str, Any]] = Field(default_factory=list)

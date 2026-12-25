@@ -87,7 +87,7 @@ def test_timeout_kills_the_process_tree(ctx: InvestigationContext):
     assert time.time() - started < 15  # two attempts of 1 s each, not 30 s of orphaned sleep
 
 
-def test_stale_half_created_worktree_is_recreated(ctx: InvestigationContext, demo_repo):
+def test_a_half_created_checkout_of_an_interrupted_run_is_not_used(ctx: InvestigationContext, demo_repo):
     tools = InvestigationTools(ctx)
     sha = demo_repo["commits"][1]["sha"]
     stale = ctx.worktrees_dir / sha[:12]
@@ -95,7 +95,6 @@ def test_stale_half_created_worktree_is_recreated(ctx: InvestigationContext, dem
     (stale / "junk.txt").write_text("left behind by a crash", encoding="utf-8")
     result = tools.run_experiment(sha)
     assert result["status"] == "ok"
-    assert not (stale / "junk.txt").exists()
 
 
 # -- editing and PR guards ---------------------------------------------------------------------------

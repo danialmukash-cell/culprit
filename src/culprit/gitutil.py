@@ -5,8 +5,11 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 
 class GitError(RuntimeError):
@@ -188,8 +191,47 @@ def prune_worktrees(repo: Path | str) -> None:
         pass
 
 
-def commit_all(repo: Path | str, message: str, author: str = "Culprit <culprit@example.com>") -> str:
+@contextmanager
+def fresh_checkout(repo: Path | str, parent: Path, ref: str, tree: str | None = None) -> Iterator[Path]:
+    """A new checkout of ``ref`` (with the files of ``tree``, if given) that is deleted afterwards.
+
+    What an earlier run left behind cannot change the result in it, and a file that some program still holds
+    open cannot block the next run.
+    """
+    dest = add_worktree(repo, parent / f"{ref[:12]}-{uuid.uuid4().hex[:6]}", ref)
+    try:
+        if tree:
+            run_git(dest, "read-tree", "--reset", "-u", "--no-recurse-submodules", tree)
+        yield dest
+    finally:
+        remove_worktree(repo, dest)
+
+
+def changed_paths(repo: Path | str, before: str, after: str) -> list[tuple[str, str]]:
+    """(status, path) of every file that differs between two trees; the status "A" means that it is new."""
+    out = run_git(repo, "diff-tree", "-r", "--no-renames", "--name-status", "-z", before, after)
+    fields = out.split("\0")
+    return list(zip(fields[::2], fields[1::2]))
+
+
+def commit_tree(worktree: Path | str, tree: str, message: str) -> str:
+    """Commit exactly the files of ``tree``, whatever else lies in the worktree. Commit hooks run as usual."""
+    head = run_git(worktree, "rev-parse", "HEAD")
+    run_git(worktree, "read-tree", tree)
+    _commit(worktree, message)
+    if changed := changed_paths(worktree, tree, "HEAD"):
+        run_git(worktree, "reset", "-q", "--soft", head)
+        raise GitError(f"a git hook of the repository changed {', '.join(path for _, path in changed)}")
+    return run_git(worktree, "rev-parse", "HEAD")
+
+
+def commit_all(repo: Path | str, message: str) -> str:
     run_git(repo, "add", "-A")
+    _commit(repo, message)
+    return run_git(repo, "rev-parse", "HEAD")
+
+
+def _commit(repo: Path | str, message: str) -> None:
     run_git(
         repo,
         "-c",
@@ -200,15 +242,8 @@ def commit_all(repo: Path | str, message: str, author: str = "Culprit <culprit@e
         "-q",
         "-m",
         message,
-        f"--author={author}",
+        "--author=Culprit <culprit@example.com>",
     )
-    return run_git(repo, "rev-parse", "HEAD")
-
-
-def keep_staged(worktree: Path | str) -> None:
-    """Make the files equal to the index: undo unstaged changes, delete new and ignored files."""
-    run_git(worktree, "checkout", "--", ".")
-    run_git(worktree, "clean", "-ffdxq")
 
 
 def diff_worktree(worktree: Path | str) -> str:

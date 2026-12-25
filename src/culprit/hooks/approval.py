@@ -16,7 +16,7 @@ from typing import Any, Iterable
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 
 from culprit.context import InvestigationContext
-from culprit.evidence import measured_lines, pull_request_refusal
+from culprit.evidence import measured_lines, pull_request_refusal, team_facts
 
 APPROVAL_INTERRUPT_PREFIX = "culprit-approval:"
 
@@ -61,6 +61,8 @@ class ApprovalHook(HookProvider):
         reason = {"tool": name, "input": tool_input, "summary": summary}
         if opens_pull_request:
             reason["measured"] = measured_lines(self.ctx)
+        elif name == "notify":  # the tool adds them to the message
+            reason["measured"] = team_facts(self.ctx)
         # Raises InterruptException the first time; returns the human's response when resumed.
         response = event.interrupt(f"{APPROVAL_INTERRUPT_PREFIX}{name}", reason=reason)
         decision, comment = normalize_decision(response)
