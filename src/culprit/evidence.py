@@ -71,6 +71,12 @@ def _failed(ctx: InvestigationContext, ref: str, config: str) -> bool:
     return tried and _measured(ctx, ref, config) is None
 
 
+def _not_tried(ctx: InvestigationContext, ref: str, config: str) -> bool:
+    """The commit is in this clone, but it was never run with this config."""
+    sha = _sha(ctx, ref)
+    return sha is not None and not any(e.sha == sha and e.config == config for e in ctx.record.experiments)
+
+
 def _worse(ctx: InvestigationContext, before: float, after: float) -> bool:
     project = ctx.project
     return math.isfinite(before) and is_worse(
@@ -121,9 +127,19 @@ def _range(ctx: InvestigationContext, before: str, last: str) -> list[str]:
     return _git(ctx.repo, "rev-list", "--ancestry-path", f"{before}..{last}").split()
 
 
+def _commits(ctx: InvestigationContext) -> list[str]:
+    """The commits that experiments ran on."""
+    return list(dict.fromkeys(e.sha for e in ctx.record.experiments if not e.sha.endswith(WIP)))
+
+
 def _dropped(ctx: InvestigationContext) -> list[str]:
-    measured = dict.fromkeys(e.sha for e in ctx.record.experiments if not e.sha.endswith(WIP))
-    return [sha for sha in measured if _first_drop(ctx, sha)]
+    return [sha for sha in _commits(ctx) if _first_drop(ctx, sha)]
+
+
+def _is_large(drop: tuple[float, float], good: float, bad: float) -> bool:
+    """Does the drop make up at least half of the way from good to bad?"""
+    before, after = drop
+    return math.isnan(after) or (not math.isnan(bad) and 2 * abs(before - after) >= abs(good - bad))
 
 
 def _in_window(ctx: InvestigationContext, window: RecordedRegression | None, sha: str) -> bool:
@@ -140,7 +156,8 @@ def _window(ctx: InvestigationContext) -> RecordedRegression | None:
     """The regression of the history, unless the run is about a later one.
 
     The nightly runs may have ended before the commits that the user asks about. That counts only if a later
-    commit was measured to make the metric worse, and none of those that the history points to.
+    commit was measured to make the metric worse, at least half as much as in the history, and if none of those
+    that the history points to was.
     """
     window = ctx.record.regression
     bad = _sha(ctx, window.first_bad_commit) if window else None
@@ -149,14 +166,29 @@ def _window(ctx: InvestigationContext) -> RecordedRegression | None:
     dropped = _dropped(ctx)
     if any(_in_window(ctx, window, sha) for sha in dropped):
         return window
-    return None if any(_range(ctx, bad, sha) for sha in dropped) else window
+    for sha in dropped:
+        for config in _configs(ctx) if _range(ctx, bad, sha) else []:
+            ends = [
+                recorded if measured is None else measured
+                for measured, recorded in (
+                    (_measured(ctx, window.last_good_commit, config), window.baseline_value),
+                    (_measured(ctx, window.first_bad_commit, config), window.regressed_value),
+                )
+            ]
+            drop = _drop(ctx, sha, config)
+            if drop and _is_large(drop, *(math.nan if value is None else value for value in ends)):
+                return None
+    return window
 
 
 def _later(ctx: InvestigationContext, sha: str) -> list[str]:
-    """The commits between this one and the code that is known to be bad, which comes first."""
+    """The commits after this one, the newest first: up to the bad one of the history, or to the measured ones."""
     window = _window(ctx)
-    bad = (_sha(ctx, window.first_bad_commit) if window else None) or _sha(ctx, "HEAD")
-    return _range(ctx, sha, bad) if bad else []
+    bad = _sha(ctx, window.first_bad_commit) if window else None
+    if bad:
+        return _range(ctx, sha, bad)
+    # Not up to HEAD: the user may commit or switch branches while the run goes on.
+    return _git(ctx.repo, "rev-list", "--topo-order", "--ancestry-path", *_commits(ctx), f"^{sha}").split()
 
 
 def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
@@ -174,22 +206,30 @@ def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
 
 
 def _small_part(ctx: InvestigationContext, sha: str) -> str | None:
-    """Most of the drop lies before or after this commit, so naming it would hide the real cause."""
+    """Most of the drop lies, or may lie, before or after this commit: naming it could hide the real cause."""
     window, later = _window(ctx), _later(ctx, sha)
+    ends = [window.last_good_commit, window.first_bad_commit] if window else []
+    not_known, large = None, False
     for config in _configs(ctx):
-        if drop := _drop(ctx, sha, config):
-            before, after = drop
-            good = _measured(ctx, window.last_good_commit, config) if window else None
-            bad = _measured(ctx, later[0], config) if later else None
-            good = before if good is None or math.isnan(good) else good
-            bad = after if bad is None else bad
-            if math.isnan(after) or not (math.isnan(bad) or 2 * abs(before - after) < abs(good - bad)):
-                return None
+        if not (drop := _drop(ctx, sha, config)):
+            continue
+        if missing := next((ref for ref in ends if _not_tried(ctx, ref, config)), None):
+            not_known = (
+                f"the metric history shows its drop between {_ends(window)}, and `{missing[:7]}` was not measured "
+                f"with config `{config}`, so nobody knows how much of that drop it explains"
+            )
+            continue
+        good = _measured(ctx, window.last_good_commit, config) if window else None
+        good = drop[0] if good is None or math.isnan(good) else good
+        values = (_measured(ctx, commit, config) for commit in later)
+        bad = next((value for value in values if value is not None), drop[1])
+        if not _is_large(drop, good, bad):
             return (
-                f"it explains only {_shown(before)} → {_shown(after)} of the drop from {_shown(good)} to "
+                f"it explains only {_shown(drop[0])} → {_shown(drop[1])} of the drop from {_shown(good)} to "
                 f"{_shown(bad)} (config `{config}`)"
             )
-    return None
+        large = True
+    return None if large else not_known
 
 
 def proven_commits(ctx: InvestigationContext) -> list[str]:
@@ -264,7 +304,10 @@ def _good_and_bad(ctx: InvestigationContext, config: str) -> tuple[float | None,
     if good is None or bad is None:
         drops = (_drop(ctx, sha, config) for sha in _dropped(ctx) if _in_window(ctx, window, sha))
         before, after = next((drop for drop in drops if drop), (None, None))
-        good, bad = before if good is None else good, after if bad is None else bad
+        # The parent of a drop may lie halfway down already, so it does not replace a good commit that can be run.
+        if good is None and not (window and _not_tried(ctx, window.last_good_commit, config)):
+            good = before
+        bad = after if bad is None else bad
     return good, bad
 
 
@@ -323,8 +366,8 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
     window = _window(ctx)
     good_ref = window.last_good_commit[:12] if window else "<a commit where the metric was fine>"
     other_drop = (
-        f" The metric history shows its drop between {_ends(window)}. If this run is about a later one, measure "
-        "the commit that caused it and its parent."
+        f" The metric history shows its drop between {_ends(window)}. If this run is about a later one, at "
+        "least half as large, measure the commit that caused it and its parent."
         if window
         else ""
     )
@@ -424,8 +467,8 @@ def opened_pull_request(ctx: InvestigationContext) -> dict | None:
 
 def pull_request_refusal(ctx: InvestigationContext) -> str | None:
     """Why no pull request may be opened now, in words the model can act on; None if it may."""
-    record, worktree = ctx.record, ctx.fix_worktree
-    if not record.fix_branch or worktree is None or not worktree.exists():
+    record = ctx.record
+    if not record.fix_branch or ctx.fix_worktree is None:
         return "no fix branch: call start_fix and make changes first"
     if opened := opened_pull_request(ctx):
         return f"the pull request is open already: {opened['url']}. Finish and report."

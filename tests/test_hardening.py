@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -267,6 +268,27 @@ def test_a_locked_checkout_of_an_interrupted_run_can_be_removed(tiny_repo: Path,
     gitutil.run_git(tiny_repo, "worktree", "add", "--lock", "--detach", str(dest), "HEAD")
     gitutil.remove_worktree(tiny_repo, dest)
     assert not dest.exists() and "half" not in gitutil.run_git(tiny_repo, "worktree", "list")
+
+
+def test_a_fix_folder_that_lost_its_repository_is_not_taken_for_one(tiny_ctx, tiny_repo: Path):
+    """Windows keeps the empty folder if a terminal is open in it. git would go up to the user's repository."""
+    ctx = replace(tiny_ctx, run_dir=tiny_repo / "runs" / "tiny")
+    tools = InvestigationTools(ctx)
+    tools.start_fix()
+    tools.write_file("guard.py", "x = 1\n")
+    fix = ctx.fix_worktree
+    gitutil.remove_worktree(tiny_repo, fix)
+    fix.mkdir()
+    (tiny_repo / "mine.txt").write_text("staged by the user", encoding="utf-8")
+    gitutil.run_git(tiny_repo, "add", "mine.txt")
+    before = gitutil.resolve_sha(tiny_repo, "HEAD")
+    ctx.record.status = RunStatus.FAILED
+    RunManager._cleanup_worktrees(ctx)
+    assert "error" in tools.write_file("guard.py", "x = 2\n")
+    assert gitutil.resolve_sha(tiny_repo, "HEAD") == before
+    assert gitutil.run_git(tiny_repo, "diff", "--cached", "--name-only") == "mine.txt"
+    assert tools.start_fix("culprit/again")["already_started"] is False
+    assert (ctx.fix_worktree / ".git").exists()
 
 
 def test_a_slow_git_command_is_a_git_error(tiny_repo: Path):

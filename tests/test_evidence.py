@@ -957,8 +957,8 @@ def test_a_value_that_is_still_bad_is_no_repair(tools: InvestigationTools):
     assert (report.culprit_commit, report.not_proven) == (broken[:7], [])
 
 
-@pytest.mark.parametrize("small", ["first", "last"])
-@pytest.mark.parametrize("history", [True, False])
+# Without a history nobody knows that 0.9 was the good value, so there is no fourth case.
+@pytest.mark.parametrize("small, history", [("first", True), ("last", True), ("first", False)])
 def test_a_small_step_of_a_long_way_down_is_not_singled_out(tools: InvestigationTools, small, history):
     """The run measured 0.9 -> 0.5 and found a commit that explains a tenth of it. Another one did the rest."""
     good = commit_value(tools.ctx.repo, 0.9, "good")
@@ -969,8 +969,6 @@ def test_a_small_step_of_a_long_way_down_is_not_singled_out(tools: Investigation
     if history:
         record_history(tools.ctx.repo, **{good: 0.9, last: 0.5})
         tools.get_metric_history()
-    elif small == "last":
-        pytest.skip("without a history nobody knows that 0.9 was the good value")
     for ref in (good, last, small_one, f"{small_one}~1"):
         tools.run_experiment(ref)
     report = settle(tools, small_one)
@@ -1007,6 +1005,81 @@ def test_an_older_drop_of_the_history_does_not_hide_the_one_that_was_found(tools
     assert "0.95" in report.not_proven[0] and accepted[:7] in report.not_proven[0]
     tools.ctx.record.report = report
     assert "(metric history)" not in render_report_markdown(tools.ctx.record)
+
+
+def test_a_small_drop_after_the_history_does_not_replace_the_one_in_it(tools: InvestigationTools):
+    """Else a fix that recovers 0.04 of 0.44 would count, because it brings back what came last."""
+    repo = tools.ctx.repo
+    good = commit_value(repo, 0.9, "good")
+    commit_value(repo, 0.5, "the real one")
+    bad = commit_value(repo, 0.5, "innocent")
+    record_history(repo, **{good: 0.9, bad: 0.5})
+    small = commit_value(repo, 0.46, "a small one after the last nightly run")
+    tools.get_metric_history()
+    for ref in (good, bad, small):
+        tools.run_experiment(ref)
+    tools.run_experiment(start_fix(tools, 0.5))
+    assert "0.9 at the good commit" in refused(tools)
+    report = settle(tools, small)
+    assert (report.culprit_commit, report.recovered_value, report.baseline_value) == (None, None, 0.9)
+
+
+@pytest.mark.parametrize("step", ["last", "first"])
+def test_both_ends_of_the_history_must_be_measured_to_name_a_commit(tools: InvestigationTools, step):
+    """The history shows 0.9 -> 0.5. One end alone does not tell that the commit explains a tenth of that."""
+    repo = tools.ctx.repo
+    good = commit_value(repo, 0.9, "good")
+    first = commit_value(repo, 0.54 if step == "last" else 0.86, "one")
+    commit_value(repo, 0.54 if step == "last" else 0.86, "innocent")
+    last = commit_value(repo, 0.5, "two")
+    record_history(repo, **{good: 0.9, last: 0.5})
+    tools.get_metric_history()
+    small, end = (last, good) if step == "last" else (first, last)
+    for ref in (small, f"{small}~1"):
+        tools.run_experiment(ref)
+    report = settle(tools, small)
+    assert report.culprit_commit is None and end[:7] in report.not_proven[0], report.not_proven
+    if step == "last":
+        tools.run_experiment(start_fix(tools, 0.54))
+        assert good[:12] in refused(tools)
+
+
+def test_a_good_commit_that_no_longer_runs_does_not_block_the_fix(tools: InvestigationTools):
+    """It was tried. Then the parent of the commit that broke the metric is the best yardstick there is."""
+    repo = tools.ctx.repo
+    exp = (repo / "exp.py").read_text(encoding="utf-8")
+    good = commit_code(repo, exp_py="import a_package_that_is_gone")
+    commit_code(repo, exp_py=exp)
+    commit_value(repo, 0.9, "innocent")
+    bad = commit_value(repo, 0.5, "breaks it")
+    record_history(repo, **{good: 0.9, bad: 0.5})
+    tools.get_metric_history()
+    for ref in (good, bad, f"{bad}~1"):
+        tools.run_experiment(ref)
+    tools.run_experiment(start_fix(tools))
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    assert settle(tools, bad).culprit_commit == bad[:7]
+
+
+@pytest.mark.parametrize("repaired", [True, False])
+@pytest.mark.parametrize(
+    "move", [["switch", "-q", "-c", "feature", "HEAD~4"], ["commit", "-q", "--allow-empty", "-mx"]]
+)
+def test_what_the_user_does_with_the_repository_meanwhile_changes_no_answer(
+    tools: InvestigationTools, repaired, move
+):
+    repo = tools.ctx.repo
+    good = commit_value(repo, 0.9, "good")
+    first = commit_value(repo, 0.5 if repaired else 0.86, "one")
+    second = commit_value(repo, 0.9 if repaired else 0.86, "two")
+    commit_value(repo, 0.4, "the real one")
+    last = commit_value(repo, 0.4, "innocent")
+    for ref in (good, last, first, second):
+        tools.run_experiment(ref)
+    before = settle(tools, first)
+    gitutil.run_git(repo, "-c", "user.name=x", "-c", "user.email=x@example.com", *move)
+    assert before.culprit_commit is None
+    assert settle(tools, first).not_proven == before.not_proven
 
 
 @pytest.mark.parametrize("suggested", [None, "HEAD~1", "deadbeef"])

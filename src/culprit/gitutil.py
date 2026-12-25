@@ -181,7 +181,7 @@ def read_file_at(repo: Path | str, path: str, ref: str = "HEAD") -> str:
 def add_worktree(repo: Path | str, dest: Path, ref: str, new_branch: str | None = None) -> Path:
     dest = Path(dest).resolve()  # git resolves relative paths against the repo, not our cwd
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists():
+    if (dest / ".git").exists():
         return dest
     how = ["-b", new_branch] if new_branch else ["--detach"]
     try:

@@ -603,8 +603,7 @@ class RunManager:
         """Remove detached experiment worktrees (the fix worktree is kept so the branch stays reviewable)."""
         if ctx.record.status not in (RunStatus.COMPLETED, RunStatus.FAILED):
             return
-        fix = ctx.fix_worktree
-        if fix and fix.exists() and opened_pull_request(ctx) is None:
+        if ctx.fix_worktree and opened_pull_request(ctx) is None:
             for _ in range(2):  # a commit hook that corrects the files lets them pass the second time
                 try:
                     ctx.commit_fix("culprit: proposed fix (no pull request)")

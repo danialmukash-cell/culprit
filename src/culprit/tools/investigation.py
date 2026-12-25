@@ -394,7 +394,7 @@ class InvestigationTools:
             branch_name: Optional branch name; defaults to culprit/fix-<run id>.
         """
         record = self.ctx.record
-        if record.fix_branch and self.ctx.fix_worktree and self.ctx.fix_worktree.exists():
+        if record.fix_branch and self.ctx.fix_worktree:
             return {"branch": record.fix_branch, "worktree": record.fix_worktree, "already_started": True}
         branch = branch_name or f"culprit/fix-{record.run_id}"
         wt = self.ctx.run_dir / "fix"
@@ -420,7 +420,7 @@ class InvestigationTools:
 
     def _fix_path(self, path: str) -> tuple[Path | None, dict | None]:
         wt = self.ctx.fix_worktree
-        if wt is None or not wt.exists():
+        if wt is None:
             return None, {"error": "call start_fix before editing files"}
         target = (wt / path).resolve()
         if wt.resolve() not in target.parents and target != wt.resolve():
