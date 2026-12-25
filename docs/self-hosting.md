@@ -39,14 +39,15 @@ for self-hosting. Deploying to AgentCore is a different document: [deploy-agentc
 
 The deployment options side by side: [diagrams/deployment.svg](diagrams/deployment.svg).
 
-**One hard constraint, everywhere in this document:** exactly one Culprit process may use a runs
-directory at a time. Every `RunManager` marks all `running`/`reporting` runs it finds on disk as
-`failed` when it starts, because it cannot own their threads. So: do not scale the service to more
-than one replica, do not run uvicorn with `--workers > 1`, and do not run `culprit` CLI commands
-inside the serving container while an investigation is in flight — use the HTTP API instead. ✅
-Verified: with a run in flight on the compose container, a second container on the same volume
-printed that run as `FAILED` with `error = "the Culprit process exited while this run was executing;
-start a new investigation"`.
+**One hard constraint, everywhere in this document:** exactly one Culprit **server** may use a runs
+directory at a time. When a server starts (`culprit serve` or the AgentCore entrypoint), it marks all
+`running`/`reporting` runs it finds on disk as `failed`, because it cannot own their threads. So: do not
+scale the service to more than one replica, do not run uvicorn with `--workers > 1`, and do not
+(re)start the server while a run started by a CLI command such as `culprit watch` is executing on the
+same directory. `culprit` commands themselves never touch the runs of another process (`clean` needs
+`--force` for a run that is executing), so they are safe next to a running server. (In the first release
+they were not: the container checks under [Verification status](#verification-status) saw a second process
+mark a run in flight as `failed`.)
 
 ---
 
@@ -115,8 +116,8 @@ available here were expired), so the Bedrock path in a container is code-read on
 ### First run
 
 The dashboard's start panel offers the `churn-model` demo and builds it for you — that button calls
-`POST /api/demo/init`, which trains the model a few times (✅ 7.4 s here). The second demo repo has no
-button; create it while no investigation is running:
+`POST /api/demo/init`, which trains the model a few times (✅ 7.4 s here). The `fraud-risk` button next
+to it does the same for the second demo repo, and so does the command:
 
 ```bash
 docker compose exec culprit culprit demo init-secondary   # ✅ 9.2 s, pr_auc 0.7921 → 0.4384
@@ -130,8 +131,7 @@ docker compose down                               # ✅ stop; the culprit-data v
 docker compose down -v                            # ✅ stop and DELETE all runs and demo repos
 ```
 
-`docker compose exec culprit culprit runs` also works, but only when nothing is running — see the
-one-process constraint above.
+`docker compose exec culprit culprit runs` also works, at any time.
 
 ## 2. Plain Docker
 
@@ -150,8 +150,7 @@ What the image does (all of this is in `Dockerfile.dashboard`):
 
 * two-stage build: the build stage resolves the package into `/install`, the runtime stage is
   `python:3.11-slim` + `git` + that prefix copied into `/usr/local` — no pip cache, no compilers,
-  and deliberately **no virtualenv** (see the box in [§4](#4-bare-metal-systemd) for why a venv
-  breaks the experiment subprocess). `git` is a hard requirement: every investigation shells out to
+  and no virtualenv, which a container does not need. `git` is a hard requirement: every investigation shells out to
   it (a worktree per experiment, a branch and a commit for the fix) and the demo generator needs
   git ≥ 2.28 for `git init -b main`. ✅ In the built image: `git 2.47.3`, `Python 3.11.16`;
 * runs as the non-root user `culprit` (uid 10001) — ✅ `id` inside the container prints
@@ -252,42 +251,33 @@ host repository afterwards.
   `safe.directory`, is the fix.
 
 Private git URLs: `POST /api/runs` also accepts an `http(s)://`, `git@` or `ssh://` URL, which
-`RunManager._materialize_repo` clones into `<runs_dir>/_repos/`. The clone uses the container's git
-credentials, so a private URL needs a credential helper, a mounted `~/.ssh`, or a token embedded in
-the URL. **UNVERIFIED:** only local paths were exercised here.
+`RunManager._clone` clones into `<runs_dir>/_repos/<name>-<hash of the URL>/`. A later run on the same URL
+fetches that clone and checks out the remote's default branch, unless another run is using it. The clone
+uses the container's git credentials, so a private URL needs a credential helper, a mounted `~/.ssh`, or a
+token embedded in the URL. An embedded token does not appear in error messages or directory names, but git
+stores it in the clone's `.git/config`. **UNVERIFIED:** only local paths were exercised here.
 
 Cleanup: `culprit clean <run_id> [--delete-branch]` removes the worktrees a run registered in the
-target repository. Note that the worktree is registered with the **container** path
+target repository. It refuses (exit code 1) while the fix worktree has uncommitted changes; `--force`
+discards them. Note that the worktree is registered with the **container** path
 (`/data/runs/<id>/fix`), so from the host the entry shows as `prunable` — run `culprit clean` inside
 the same container layout, or `git worktree prune` in the repository. ✅ Observed in
 `git worktree list` on the host after a container run.
 
 ## 4. Bare metal (systemd)
 
-> **Read this before installing into a virtualenv — it changes the install command.** To run a
-> project's experiment command, Culprit creates `<run_dir>/bin/python` as a **symlink to
-> `sys.executable`** and puts that directory first on `PATH`, so that a bare `python` in your
-> `experiment_command` runs in Culprit's environment (`src/culprit/tools/investigation.py`,
-> `_python_shim_path`). A symlink pointing into a virtualenv's `bin/` **defeats CPython's venv
-> detection**: the child process starts with the base interpreter's `sys.prefix`, so Culprit's own
-> dependencies (pandas, scikit-learn) are not importable and every experiment fails with
-> `ModuleNotFoundError`.
+> **Which `python` runs the experiments.** A bare `python` in a project's `experiment_command` or
+> `test_command` is Culprit's own interpreter, so the project's dependencies must be installed next to
+> Culprit. On Linux and macOS that is a small script, `<run_dir>/bin/python`, first on `PATH`
+> (`write_python_wrapper` in `src/culprit/procutil.py`); on Windows it is the interpreter's own directory.
+> Culprit may be installed in a virtualenv. In the first release that did not work: the file was a symlink,
+> which hides the virtualenv from CPython, and every experiment failed with `ModuleNotFoundError`. The
+> script is covered by a test with a POSIX shell on Windows; **UNVERIFIED** on a Linux host.
 >
-> Verified here (Python 3.10 on this host): calling `<venv>/bin/python` directly gives
-> `sys.prefix = <venv>`, while calling a symlink to it from another directory gives
-> `sys.prefix = /usr` — for a `python -m venv` **and** for a `python -m venv --copies` venv.
-> Verified consequence: an earlier build of the dashboard image that installed into `/opt/venv`
-> failed every experiment with `ModuleNotFoundError: No module named 'sklearn'`. That is why
-> `Dockerfile.dashboard` installs into the image's base interpreter (verified: the shim resolves to
-> `/usr/local/bin/python3.11` and the full investigation completes).
->
-> So for bare metal, in order of preference: **run the container instead** (§1/§2); or install into
-> an interpreter that already exposes the dependencies to the service user (`pip install --user`,
-> distribution packages); or — only if you insist on a venv — keep it *and* make every target
-> repository's `experiment_command` call the interpreter by absolute path
-> (`/var/lib/culprit/venv/bin/python -m churn.train ...`), which the PATH shim does not intercept.
+> If a project needs another environment, name its interpreter by absolute path in the command
+> (`/srv/ml/venv/bin/python -m churn.train ...`).
 
-Recommended install (no virtualenv, so the PATH shim keeps working):
+Install for the service user (or into a virtualenv it owns — then adjust `ExecStart` below):
 
 ```bash
 sudo useradd --system --create-home --home-dir /var/lib/culprit culprit
@@ -347,7 +337,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now culprit
 **UNVERIFIED:** this unit file was not installed or started anywhere, and neither bare-metal install
 variant was executed — they are written from the verified runtime facts (working directory matters,
 the process needs write access to the runs dir *and* to the target repository, `culprit serve` reads
-`CULPRIT_HOST`/`CULPRIT_PORT`, the venv shim mechanism above), not from a live systemd run.
+`CULPRIT_HOST`/`CULPRIT_PORT`), not from a live systemd run.
 
 The target repository must be writable by the service user and needs its full git history — the same
 two requirements as [§3](#3-investigating-your-own-repository).
@@ -361,19 +351,21 @@ culprit record-nightly /repos/churn-model    # run the project's nightly config,
 culprit watch /repos/churn-model --once      # investigate if the last nightly regressed
 ```
 
-`watch --once` compares the two most recent nightlies, and starts at most one investigation per
-good→bad window (the dedup key lives in `<runs_dir>/_watch/<hash>.json`). Its exit code is the
-interface:
+`watch --once` looks for the latest drop above the threshold between two consecutive nightlies of the
+same config, ignores it if the metric has recovered since, and starts at most one investigation per
+good→bad window (the dedup key lives in `<runs_dir>/_watch/<hash>.json`). A failed investigation counts as
+handled — continue it with `culprit resume <run_id> --retry` — but one that could not start, because the
+model provider is not configured, does not: the next check tries again. Its exit code is the interface:
 
 | Exit code | Meaning |
 | --- | --- |
 | `0` | no regression, or the window was already investigated, or the run completed unattended |
 | `3` | an investigation is **awaiting human approval** — go to the dashboard |
-| `1` | the investigation failed |
+| `1` | the investigation failed, or could not start |
 
-In containers, run these as one-shot containers on the same volume — not inside the serving
-container, because of the one-process constraint (both would be a `RunManager` over the same runs
-directory; the timer's run is safe only while the dashboard has nothing in flight):
+In containers, run these as one-shot containers on the same volume. They do not disturb the dashboard's
+runs; only do not restart the dashboard while `watch` is executing, because a starting server marks that
+run as failed:
 
 ```bash
 docker run --rm -v culprit-data:/data -v /srv/ml/churn-model:/repos/churn-model \
@@ -396,7 +388,7 @@ A systemd timer (or a cron line) around those two commands is all the scheduling
 ships no scheduler. **UNVERIFIED:** no timer/cron unit was installed here.
 
 After any install, `culprit doctor` is the built-in self-check — ✅ inside the image it reported
-`python ✔ 3.11.16`, `git ✔ /usr/bin/git`, `strands-agents ✔ 1.55.1`, the provider, the runs dir and
+`python ✔ 3.11.16`, `git ✔ /usr/bin/git`, `strands-agents ✔ 1.55.1` (the version at the time), the provider, the runs dir and
 both demo repos, and exited 0.
 
 ## 6. Behind a reverse proxy
@@ -438,6 +430,11 @@ culprit.example.com {
 **UNVERIFIED:** neither proxy configuration was executed here; both are written against the verified
 SSE behaviour of the app (10 s keep-alives, `X-Accel-Buffering: no`).
 
+**Tell Culprit the public name.** Without `CULPRIT_API_TOKEN`, the app answers only to requests for
+`localhost`, `127.0.0.1`, `::1` and its own `CULPRIT_HOST`; everything else gets
+`400 unknown host '…'`. Both configurations above pass the original `Host` header on, so set
+`CULPRIT_ALLOWED_HOSTS=culprit.example.com` (or a token, which a public instance needs anyway).
+
 A reverse proxy is also the only place you can put real authentication in front of the *read* API —
 see below.
 
@@ -449,13 +446,13 @@ see below.
 
 An investigation runs the target repository's `experiment_command` (and `test_command`) as a **shell
 command**, in a subprocess of the Culprit process, with that process's environment and credentials
-(`src/culprit/tools/investigation.py`, `_run_command` → `subprocess.Popen(command, shell=True, ...)`).
+(`run_command` in `src/culprit/procutil.py` → `subprocess.Popen(command, shell=True, ...)`).
 That is the design: Culprit reproduces your training run. It also means:
 
 > **Anyone who can successfully `POST /api/runs` with a repository path or git URL they control can
 > execute arbitrary code as the Culprit user.**
 
-A git URL is enough — `RunManager._materialize_repo` clones `http(s)://`, `git@` and `ssh://` URLs into
+A git URL is enough — `RunManager._clone` clones `http(s)://`, `git@` and `ssh://` URLs into
 `<runs_dir>/_repos/`, and the cloned `.culprit.yaml` supplies the command that gets run.
 
 Therefore a publicly reachable instance **must** set both:
@@ -477,17 +474,22 @@ be steered by the task string.)
 
 ### What those two settings actually do
 
-`CULPRIT_API_TOKEN` (`require_token`, `src/culprit/web/app.py:27-31`) rejects a request with
+`CULPRIT_API_TOKEN` (`require_token` in `src/culprit/web/app.py`) rejects a request with
 HTTP 401 unless the `Authorization` header equals `Bearer <token>` exactly. It is attached to
 **three** routes. It is a no-op when the variable is unset: no token configured means every endpoint
-is open. In the browser, a protected instance prompts once for the token
+is open to anyone who can connect and names an accepted host (see below). In the browser, a protected instance prompts once for the token
 (`window.prompt(...)` in `index.html`) and keeps it in `localStorage` — so an operator who sets the
 token needs to hand it to each user once, and clearing site data means re-entering it.
 
-`CULPRIT_DEMO_ONLY=true` (`src/culprit/web/app.py:130-140`) makes `POST /api/runs` return 403 for any
-repository other than the two bundled demos (`demo/churn-model`, `demo/fraud-risk`, resolved against
-the server's working directory), and forces `auto_approve=False` for those runs. It also rewrites
-`POST /api/demo/init` to always (re)generate `demo/churn-model` with `force=True`.
+`CULPRIT_DEMO_ONLY=true` (`start_run` and `demo_init` in `src/culprit/web/app.py`) makes `POST /api/runs`
+return 403 for any repository other than the two bundled demos (`demo/churn-model`, `demo/fraud-risk`,
+resolved against the server's working directory), and forces `auto_approve=False` for those runs.
+`POST /api/demo/init` then ignores `dest` and only creates the bundled demo named by `scenario`.
+
+`CULPRIT_ALLOWED_HOSTS` matters only without a token. The app then checks the `Host` header
+(`require_known_host`) and answers `400` to any name other than `localhost`, `127.0.0.1`, `::1`,
+`CULPRIT_HOST` and the names in this list. This stops a web page you visit from reaching the dashboard
+through DNS rebinding. It is **not** authentication: a client on the network can send any `Host` header.
 
 Route-by-route, from the FastAPI decorators in `src/culprit/web/app.py`:
 
@@ -496,7 +498,7 @@ Route-by-route, from the FastAPI decorators in `src/culprit/web/app.py`:
 | `GET /` (dashboard) | no | no |
 | `GET /api/health` | no | no |
 | `GET /api/config` | no | no |
-| `POST /api/demo/init` | **yes** | yes — dest forced to `demo/churn-model` |
+| `POST /api/demo/init` | **yes** | yes — only the two bundled demo directories |
 | `GET /api/runs` | no | no |
 | `POST /api/runs` | **yes** | **yes — 403 for any non-demo repo** |
 | `GET /api/runs/{id}` | no | no |
@@ -521,7 +523,7 @@ If your run data is sensitive, put HTTP auth (basic auth, an OAuth2 proxy, mTLS,
 tunnel) in front of the whole app at the reverse proxy, and treat the built-in token as defence in
 depth only. Two more honest caveats about it:
 
-* it is compared with a plain `!=` on the whole header (`app.py:30`), not a constant-time compare;
+* it is one shared secret: there are no users, no expiry and no rate limit;
 * the browser's `EventSource` cannot send an `Authorization` header, which is why the SSE endpoint has
   no dependency in the first place. Any auth you add in a proxy must be cookie- or IP-based for the
   stream to keep working.
@@ -530,7 +532,8 @@ depth only. Two more honest caveats about it:
 
 * **Publish on loopback and proxy** (`-p 127.0.0.1:8000:8000`), which is the compose default. Binding
   the process itself to `0.0.0.0` on a host — `culprit serve --host 0.0.0.0` — removes the only
-  protection an untokened instance has, and nothing in Culprit warns you about that combination.
+  protection an untokened instance has. `culprit serve` prints a warning unless both `CULPRIT_API_TOKEN`
+  and `CULPRIT_DEMO_ONLY=true` are set, but it starts.
 * **A token alone is not a sandbox.** Anyone holding the token can start a run on any repository
   unless `CULPRIT_DEMO_ONLY=true` is also set. And the demo allow-list is resolved against the
   serving process's working directory, so `demo/churn-model` means *that server's* `demo/`
@@ -548,35 +551,37 @@ depth only. Two more honest caveats about it:
   exercised in this session.
 * The guard-rails (`CULPRIT_MAX_EXPERIMENTS`, `CULPRIT_MAX_TOOL_CALLS`, `CULPRIT_MAX_REPEATED_CALLS`,
   `CULPRIT_EXPERIMENT_TIMEOUT`) bound cost and runaway loops, not privilege. A timed-out experiment
-  kills the whole process group (`os.killpg`, `investigation.py:257`) on POSIX.
+  kills the whole process group on POSIX and the process tree on Windows (`_kill_tree` in
+  `src/culprit/procutil.py`).
 
 ---
 
 ## Configuration reference
 
-Complete list of the 21 variable names read by `src/culprit/settings.py`, plus the three read elsewhere in
+Complete list of the 22 variable names read by `src/culprit/settings.py`, plus the three read elsewhere in
 the code (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `CULPRIT_DEMO_TODAY`). Standard AWS credential
 variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_PROFILE`) are not
 read by Culprit at all — boto3 picks them up. The three compose-only variables
 (`CULPRIT_HOST_PORT`, `CULPRIT_BIND_ADDRESS`, `CULPRIT_CONTAINER_NAME`) are in
 [§1](#compose-only-variables); they are read by `docker-compose.yml`, not by Culprit.
 
-A `.env` file in the **working directory** is loaded automatically by python-dotenv, but it never
-overrides a variable that is already in the process environment. ✅ Verified inside the image:
+A `.env` file in the **working directory**, or in the nearest parent that has one, is loaded automatically
+by python-dotenv. Only if there is none, the `.env` of the source checkout Culprit is installed from is used.
+A `.env` file never overrides a variable that is already in the process environment. ✅ Verified inside the image:
 `/data/.env` with `CULPRIT_MAX_EXPERIMENTS=7` produced `max_experiments 7`, the same process started
 from `/tmp` fell back to `10`, and adding `-e CULPRIT_MAX_EXPERIMENTS=10` to the container made the
 environment win (`10`) over the file. Since `docker-compose.yml` sets every guard-rail explicitly, a
 `/data/.env` cannot change them under compose — use the compose `.env` (which feeds those same
 `${...}` values) instead. Note also that for every variable below, an **empty value counts as unset**
-and the default is used (`_env()`, `settings.py:18-20`).
+and the default is used (`_env()` in `settings.py`).
 
 ### Model
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CULPRIT_MODEL_PROVIDER` | `bedrock` | `bedrock` \| `anthropic` \| `openai` \| `scripted`. Lower-cased. Anything else fails preflight. `scripted` is the offline deterministic model used by the tests and the compose default. |
-| `CULPRIT_MODEL_ID` | provider default | Bedrock: the Strands default (`global.anthropic.claude-sonnet-4-6` with strands-agents 1.55.1). Anthropic: `claude-sonnet-4-5`. OpenAI: `gpt-4.1`. |
-| `CULPRIT_MODEL_TEMPERATURE` | `0.2` | Parsed with a bare `float()` — a non-numeric value raises `ValueError` and crashes the process at startup, unlike the integer settings, which fall back to their default. |
+| `CULPRIT_MODEL_ID` | provider default | Bedrock: the Strands default (`global.anthropic.claude-sonnet-4-6` with strands-agents 1.71.0). Anthropic: `claude-sonnet-4-6`. OpenAI: `gpt-4.1`. |
+| `CULPRIT_MODEL_TEMPERATURE` | `0.2`; not sent to `anthropic` | Sampling temperature. When it is unset, `bedrock` and `openai` get `0.2`, and the Anthropic API gets no temperature, because its current models and API versions reject the parameter. A number is sent to every provider; `none` is never sent — newer Claude models on Bedrock need that. Anything else logs a warning and counts as unset. |
 | `CULPRIT_MODEL_MAX_TOKENS` | `4096` | Passed to the Bedrock and Anthropic models. **Not** passed to the OpenAI model. |
 | `AWS_REGION` | unset | Region for the Bedrock client. Required for `bedrock`: preflight fails without a resolvable region. |
 | `AWS_DEFAULT_REGION` | unset | Fallback used when `AWS_REGION` is not set. |
@@ -598,9 +603,9 @@ refuses to start.
 | --- | --- | --- |
 | `CULPRIT_MAX_EXPERIMENTS` | `10` | Experiments per investigation; the budget hook cancels `run_experiment` beyond it. Bisection needs about `log2(n)+3`. |
 | `CULPRIT_EXPERIMENT_TIMEOUT` | `600` | **Ceiling**, in seconds: the effective per-experiment timeout is `min(project.experiment_timeout_s, this)`. It does not apply to `test_command`, which uses `min(project.experiment_timeout_s, 900)`. |
-| `CULPRIT_MAX_TOOL_CALLS` | `60` | Hard cap on tool calls per investigation (loop guard). |
+| `CULPRIT_MAX_TOOL_CALLS` | `60` | Hard cap on tool calls per investigation (loop guard). It counts the whole run, also across pauses and `--retry`. The number of model calls between two pauses is limited to this value plus 5, and at most 10 more for the final report. |
 | `CULPRIT_MAX_REPEATED_CALLS` | `3` | Identical (name + input) tool calls tolerated before the loop guard cancels them. |
-| `CULPRIT_APPROVAL_TOOLS` | `open_pull_request` | Comma-separated tools that pause for human approval. Setting it to `""` does **not** disable approvals (empty = unset → default restored); only a separator-only value such as `" , "` yields an empty set. |
+| `CULPRIT_APPROVAL_TOOLS` | `open_pull_request` | Comma-separated tools that pause for human approval. Setting it to `""` does **not** disable approvals (empty = unset → default restored); only a separator-only value such as `" , "` yields an empty set. An unknown tool name is refused before a run starts: a typo would silently remove the approval. |
 | `CULPRIT_AUTO_APPROVE` | `false` | `true` skips the approval interrupt entirely. Truthy values: `1`, `true`, `yes`, `on` (case-insensitive). |
 
 ### Web
@@ -610,6 +615,7 @@ refuses to start.
 | `CULPRIT_HOST` | `127.0.0.1` | Bind address for `culprit serve`. The image sets `0.0.0.0` and compose pins it — inside a container it must stay `0.0.0.0` (the healthcheck fails otherwise). |
 | `CULPRIT_PORT` | `8000` | Bind port (container-internal under compose; use `CULPRIT_HOST_PORT` for the host side). |
 | `CULPRIT_API_TOKEN` | unset | Bearer token for the three mutating POST routes. Unset = no auth at all. See [SECURITY](#security). |
+| `CULPRIT_ALLOWED_HOSTS` | unset | Without a token: comma-separated host names, besides localhost and `CULPRIT_HOST`, that the dashboard answers to — a proxy's public name, a LAN address. No port. Not used when a token is set. |
 | `CULPRIT_DEMO_ONLY` | `false` | Restricts `POST /api/runs` to the two bundled demo repositories. |
 
 ### Integrations
@@ -648,6 +654,12 @@ Per-repository configuration, parsed into `ProjectConfig` (`src/culprit/models.p
 `experiment_command` is required; unknown keys are silently ignored. A full annotated example is
 `config/culprit.example.yaml`.
 
+* `{config}` and `{out}` are quoted for the shell. A config name may be a path. On Windows, a config name
+  with a control character or one of `" & | < > ^ %` is refused.
+* `main_branch` (default `main`) is where the fix branch starts. If the repository has no such branch, the
+  default branch of `origin` is used, then the one that is checked out; the run shows a warning. A branch you
+  name here may also exist only on `origin`: then its last fetched state is used.
+
 ---
 
 ## Volumes: what lives where
@@ -664,7 +676,7 @@ verified with `docker volume ls` after `docker compose up`.
 ├── demo/churn-model/          generated demo repo (only if you built it)
 ├── demo/fraud-risk/           generated by `culprit demo init-secondary`
 └── runs/
-    ├── _repos/<name>/         clones of investigated git URLs
+    ├── _repos/<name>-<hash>/  clones of investigated git URLs
     ├── _watch/<hash>.json     `culprit watch` dedup state (one investigation per regression window)
     └── <run_id>/
         ├── run.json           the run record the API serves
@@ -673,7 +685,7 @@ verified with `docker volume ls` after `docker compose up`.
         ├── trace.jsonl        every model call and tool call
         ├── session/           the Strands conversation session (needed to resume an approval)
         ├── metrics/           raw metric JSON per experiment
-        ├── bin/               a `python` symlink shim put on PATH for the experiment command
+        ├── bin/               a `python` script put on PATH for the experiment command (not on Windows)
         ├── fix/               git worktree of the fix branch — kept after completion, on purpose
         ├── worktrees/         per-commit experiment worktrees — deleted when the run finishes
         ├── report.md/.json    the incident report
@@ -683,13 +695,13 @@ verified with `docker volume ls` after `docker compose up`.
 
 Two consequences worth knowing:
 
-* **A run is only resumable across a restart if it is `awaiting_human`.** On startup `RunManager`
+* **A run is only resumable across a restart if it is `awaiting_human`.** On startup the server
   rewrites every run that is still `running`/`reporting` on disk to `failed`
-  (`recover_stale_runs`, `service.py:84-102`) — an interrupted investigation cannot be continued.
+  (`RunManager.recover_stale_runs`) — an investigation interrupted that way has to be started anew.
   An `awaiting_human` run resumes fine from a different process, which is what makes
   `docker compose restart` safe for pending approvals, and what lets the nightly watcher hand a run
   over to the dashboard ([§5](#5-nightly-automation)). It is also the mechanism behind the
-  one-process constraint at the top of this document.
+  one-server constraint at the top of this document.
 * **`fix/` worktrees are registered inside the *target* repository's `.git`.** Removing a run
   directory by hand leaves a dangling worktree registration there. `culprit clean <run-id>
   [--delete-branch]` is the supported way to remove them.
@@ -747,9 +759,9 @@ Retention notes:
 ## Logs and observability
 
 `culprit serve` starts uvicorn with `log_level="warning"` hardcoded (`src/culprit/cli.py`), and there
-is no setting to raise it. The server log is therefore two lines and stays that way: ✅ after three
-full investigations, `docker compose logs culprit | wc -l` printed `2` (the startup banner). Do not
-expect an access log.
+is no setting to raise it. The server log is therefore a few lines and stays that way: the startup banner,
+the exposure warning (without `CULPRIT_API_TOKEN` and `CULPRIT_DEMO_ONLY=true`, a container prints it because
+it binds `0.0.0.0`), and errors. Do not expect an access log.
 
 The real trace is per run, inside `CULPRIT_RUNS_DIR`:
 
@@ -769,23 +781,27 @@ The real trace is per run, inside `CULPRIT_RUNS_DIR`:
 | Run finishes `completed` with `0` experiments and a low-confidence culprit | The container user cannot write the target repo's `.git`: the events show `git worktree add … Permission denied`. Same fix as above — `safe.directory` alone is not enough. |
 | `PermissionError` on `/data` at startup | Bind-mounted host directory not writable by uid 10001. `chown 10001:10001` it, or run with `-u "$(id -u):$(id -g)"`. |
 | Dashboard loads but a run fails instantly with "no AWS credentials found" | `CULPRIT_MODEL_PROVIDER=bedrock` (the code default) with no credentials in the container. Set `CULPRIT_MODEL_PROVIDER=scripted` or mount credentials. |
-| An in-flight run suddenly shows `failed: the Culprit process exited while this run was executing` | A second Culprit process opened the same runs directory (a CLI command in the serving container, a second replica, `--workers 2`). One process per runs dir. |
+| An in-flight run suddenly shows `failed: the Culprit process exited while this run was executing` | A server was started on the same runs directory while the run was executing (a restart, a second replica, `--workers 2`). One server per runs dir. |
 | The SSE timeline never updates for a run started elsewhere | Only the process that started the run streams live events; another process replays `events.jsonl` and then sends `event: done`. |
 | `Error response from daemon: Conflict. The container name "/culprit" is already in use` | Another container already owns that name — set `CULPRIT_CONTAINER_NAME=something-else`. |
+| `400 {"detail":"unknown host '…': add its name to CULPRIT_ALLOWED_HOSTS, or set CULPRIT_API_TOKEN"}` | The dashboard was opened by a name or address other than localhost and no token is set. Do what the message says ([§6](#6-behind-a-reverse-proxy)). |
 | Port 8000 already in use | `CULPRIT_HOST_PORT=18080 docker compose up -d`. |
 | Backup archive is ~135 bytes | The volume name in the `docker run` line does not exist, so Docker created an empty one. Use `culprit-data` (see [Backup](#backup-and-retention)). |
 | `FileExistsError: ... demo/churn-model already exists (use --force to recreate)` | `culprit demo init` refuses to overwrite. Add `--force`. |
 | Timeline stops updating behind a proxy | SSE is being buffered — set `proxy_buffering off` (nginx) and a long `proxy_read_timeout`. Also check you are not proxying under a sub-path, which is unsupported. |
-| A run is stuck at `running` after a restart | Expected: it was marked `failed` on startup. Start a new investigation. |
+| A run is `failed` after a restart | Expected: it was executing when the server stopped. Start a new investigation. |
+| A run started with a CLI command stays at `running` although that process was killed | Only a starting server marks such runs as `failed`: restart it when nothing else is executing. |
 | Container is `unhealthy` | `docker inspect --format '{{json .State.Health}}' culprit` — the healthcheck hits `/api/health` on `CULPRIT_PORT` and refuses a loopback `CULPRIT_HOST`. |
-| Every experiment fails with `ModuleNotFoundError` for a package Culprit itself depends on | The `<run_dir>/bin/python` shim is a symlink and Culprit is installed in a virtualenv — see the box in [§4](#4-bare-metal-systemd). |
-| `ValueError: could not convert string to float` at startup | A malformed `CULPRIT_MODEL_TEMPERATURE`. Unlike the integer settings it has no fallback. |
+| Every experiment fails with `ModuleNotFoundError` | The project's dependencies are not installed in Culprit's environment, which is where a bare `python` in `experiment_command` runs — see the box in [§4](#4-bare-metal-systemd). |
+| `CULPRIT_MODEL_TEMPERATURE='…' is neither a number nor 'none'; using 0.2` | A malformed value; the setting is treated as unset. |
+| A real model rejects the request because of `temperature` | Set `CULPRIT_MODEL_TEMPERATURE=none`. |
 
 ## Verification status
 
 Executed while writing and revising this document, on Linux/amd64 (Docker Engine 29.1.3, Compose
 v2.39.1), always with `CULPRIT_MODEL_PROVIDER=scripted` and a host port in the 181xx range because
-8000 was busy:
+8000 was busy. All of it was measured on the September 2026 release (Strands Agents 1.55.1); **the image
+has not been rebuilt since**:
 
 * **Build and run:** `docker build -f Dockerfile.dashboard -t culprit-dash .` → exit 0, 828 MB,
   `amd64/linux`, user `culprit` (uid 10001), `git 2.47.3`, `Python 3.11.16`; both `docker compose up

@@ -6,7 +6,7 @@ rendered on its own.
 
 **These three supersede `../architecture.png`, `../architecture.svg` and `../architecture.mmd`.**
 That Mermaid diagram's hook box lists three hooks; the agent registers four
-(`src/culprit/agents/investigator.py:77-84`). `../architecture-final.png` is marketing art (the
+(`build_agent` in `src/culprit/agents/investigator.py`). `../architecture-final.png` is marketing art (the
 Devpost thumbnail), not a system diagram. Where they disagree, these three are current.
 
 Amber means the same thing in all three: *implemented, but not executed in this repository.*
@@ -43,7 +43,7 @@ Every number on it comes from the bundled churn demo run with the **offline scri
 * **4** experiments isolate the culprit (2 calibration + 2 bisection); a **5th** verifies the fix
   branch. Five in total, matching `"experiments": 5` in
   [`../evidence/offline-evaluation-churn.json`](../evidence/offline-evaluation-churn.json).
-* The commit SHAs are **date-derived**: `demo_today()` (`src/culprit/demo/builder.py:46-52`) uses
+* The commit SHAs are **date-derived**: `demo_today()` (`src/culprit/demo/builder.py`) uses
   today's UTC date unless `CULPRIT_DEMO_TODAY` is set, so a demo generated on another day has
   different ids. To reproduce `f665601 → 5022740`, culprit `c249462`, run
   `CULPRIT_DEMO_TODAY=2026-09-13 culprit demo init --force`.
@@ -62,7 +62,7 @@ which ran the churn golden path to `completed` inside the container
 ([verification status](../self-hosting.md#verification-status)). Amber is the AgentCore image, the
 ECR push, the deployment, a real model provider, the live GitHub/Slack adapters and the reverse-proxy
 configs — none of those were executed. The test *count* is deliberately not baked into the image;
-it lives in [`../release-review.md`](../release-review.md), which can be edited without a re-render.
+it lives in [`../validation.md`](../validation.md), which can be edited without a re-render.
 
 ## Re-rendering
 

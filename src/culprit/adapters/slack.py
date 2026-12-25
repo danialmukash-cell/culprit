@@ -27,7 +27,7 @@ class LocalNotifier:
 
     def send(self, channel: str, text: str) -> dict[str, Any]:
         record = {"ts": utcnow_iso(), "channel": channel, "text": text}
-        with self.path.open("a") as fh:
+        with self.path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record) + "\n")
         return {"mode": self.mode, "channel": channel, "path": str(self.path.resolve()), "delivered": True}
 

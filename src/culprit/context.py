@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +26,7 @@ def load_project_config(repo: Path, overrides: dict[str, Any] | None = None) -> 
     cfg_path = repo / ".culprit.yaml"
     data: dict[str, Any] = {}
     if cfg_path.exists():
-        data = yaml.safe_load(cfg_path.read_text()) or {}
+        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
     data.update({k: v for k, v in (overrides or {}).items() if v is not None})
     if "experiment_command" not in data:
         raise ValueError(
@@ -59,7 +60,7 @@ class InvestigationContext:
         self.run_dir.mkdir(parents=True, exist_ok=True)
         events_path = self.run_dir / "events.jsonl"
         if events_path.exists():
-            with events_path.open() as fh:
+            with events_path.open("rb") as fh:
                 self._seq = sum(1 for _ in fh)
 
     # -- event log ------------------------------------------------------------------------------
@@ -67,7 +68,7 @@ class InvestigationContext:
         with self._lock:
             self._seq += 1
             event = TraceEvent(seq=self._seq, kind=kind, data=data or {})
-            with (self.run_dir / "events.jsonl").open("a") as fh:
+            with (self.run_dir / "events.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(event.model_dump_json() + "\n")
         for listener in list(self.listeners):
             try:
@@ -79,8 +80,8 @@ class InvestigationContext:
     def save(self) -> None:
         """Persist the run record atomically."""
         self.record.updated_at = utcnow_iso()
-        tmp = self.run_dir / "run.json.tmp"
-        tmp.write_text(self.record.model_dump_json(indent=2))
+        tmp = self.run_dir / f"run.json.{uuid.uuid4().hex[:8]}.tmp"
+        tmp.write_text(self.record.model_dump_json(indent=2), encoding="utf-8")
         # Windows can briefly deny atomic replacement while the dashboard reads the file.
         # Preserve atomic writes; retry only sharing/access errors, with a bounded wait.
         for attempt in range(10):
@@ -108,5 +109,5 @@ class InvestigationContext:
     def trace(self, entry: dict[str, Any]) -> None:
         """Append a raw trace line (model/tool lifecycle) to ``trace.jsonl``."""
         entry = {"ts": utcnow_iso(), **entry}
-        with (self.run_dir / "trace.jsonl").open("a") as fh:
+        with (self.run_dir / "trace.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, default=str) + "\n")

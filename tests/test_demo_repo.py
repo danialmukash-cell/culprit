@@ -37,5 +37,5 @@ def test_nightly_history_shows_the_regression(demo_repo):
 def test_metrics_history_is_untracked(demo_repo):
     repo = Path(demo_repo["path"])
     assert gitutil.run_git(repo, "status", "--porcelain") == ""
-    payload = json.loads(Path(demo_repo["metrics_history"]).read_text())
+    payload = json.loads(Path(demo_repo["metrics_history"]).read_text(encoding="utf-8"))
     assert payload["project"] == "churn-model"

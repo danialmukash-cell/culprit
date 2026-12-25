@@ -12,10 +12,8 @@
 # ---------------------------------------------------------------------------------------------
 # Build stage: resolve and install the package (and its deps) into a relocatable prefix.
 #
-# Deliberately NOT a virtualenv: to run a project's experiment command, Culprit puts a
-# `<run_dir>/bin/python` symlink to sys.executable on PATH. A symlink into a venv's bin/ defeats
-# CPython's venv detection (sys.prefix falls back to the base install), so the experiment
-# subprocess would not see pandas/scikit-learn. Installing into the base interpreter avoids it.
+# Not a virtualenv: the image has only one application, and experiments run in the same interpreter
+# (Culprit puts a `python` script that calls sys.executable first on PATH).
 # ---------------------------------------------------------------------------------------------
 FROM python:3.11-slim AS build
 

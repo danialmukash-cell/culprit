@@ -13,7 +13,7 @@ could have replayed. Adjust the numbers in the narration to what you actually se
 ```bash
 culprit demo init --force                 # fresh repo: 'five PRs merged yesterday', bad nightly this morning
 culprit serve --open                      # dashboard at http://127.0.0.1:8000
-# in the sidebar: "Use demo repo"; leave the metric empty (f1 from .culprit.yaml)
+# on the start screen: "churn-model"; leave the metric empty (f1 from .culprit.yaml)
 # extra instructions: "Five PRs merged yesterday; the nightly F1 dropped."
 ```
 
@@ -123,5 +123,6 @@ prefer to start from the dashboard, click Investigate instead — the rest of th
 * The model picks a different (valid) fix → that's fine; the verification experiment is the proof.
 * Model writes a failing guard test → let it iterate once on camera ("it noticed and fixed the test");
   if it loops, cut and restart from `culprit demo init --force`.
-* Approval accidentally rejected → `culprit resume <id> --approve` from a terminal — a nice moment
-  to show cross-process resume.
+* Approval accidentally rejected → that is final: the run completes without a pull request (the fix stays
+  committed on `culprit/fix-<id>`). Click **+ New** and investigate again. To show cross-process resume,
+  answer a waiting run with `culprit resume <id> --approve` from a terminal instead of the button.

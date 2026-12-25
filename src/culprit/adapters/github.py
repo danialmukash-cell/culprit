@@ -46,7 +46,8 @@ class LocalPullRequests:
         diff = gitutil.run_git(repo, "diff", "--no-color", f"{base}...{branch}")
         path = self.run_dir / "pull_request.md"
         path.write_text(
-            f"# {title}\n\n`{branch}` → `{base}`\n\n{body}\n\n---\n\n## Diff\n\n```diff\n{diff}\n```\n"
+            f"# {title}\n\n`{branch}` → `{base}`\n\n{body}\n\n---\n\n## Diff\n\n```diff\n{diff}\n```\n",
+            encoding="utf-8",
         )
         return {
             "mode": self.mode,
@@ -74,6 +75,7 @@ class GitHubPullRequests:
 
     def open_pull_request(self, repo: Path, branch: str, base: str, title: str, body: str) -> dict[str, Any]:
         gitutil.run_git(repo, "push", "-u", "origin", branch, timeout=180)
+        base = base.removeprefix("origin/")  # the API wants a branch name, not a remote-tracking ref
         headers = {
             "Authorization": f"Bearer {self.token}",
             "Accept": "application/vnd.github+json",

@@ -23,6 +23,13 @@ from culprit import gitutil
 
 COMMITTER = ("Demo Bot", "demo@culprit.dev")
 DEMO_MARKER = "culprit-demo"
+UNFINISHED = "unfinished"  # a line of the marker until the last build step is done
+
+
+def is_built(dest: Path) -> bool:
+    """Whether ``dest`` is a demo repository whose build was finished."""
+    marker = dest / ".git" / DEMO_MARKER
+    return marker.exists() and UNFINISHED not in marker.read_text(encoding="utf-8").splitlines()
 
 
 @dataclass
@@ -57,7 +64,7 @@ def _write_files(root: Path, files: dict[str, str]) -> None:
     for rel, content in files.items():
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8")
 
 
 def run_evaluation(repo: Path, sha: str, module: str, config: str, scratch: Path, timeout: int = 300) -> dict:
@@ -69,13 +76,14 @@ def run_evaluation(repo: Path, sha: str, module: str, config: str, scratch: Path
         [sys.executable, "-m", module, "--config", config, "--out", str(out)],
         cwd=str(wt),
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
     )
     if proc.returncode != 0:
         raise RuntimeError(f"demo evaluation failed at {sha[:7]}: {proc.stderr[-2000:]}")
-    metrics = json.loads(out.read_text())
+    metrics = json.loads(out.read_text(encoding="utf-8"))
     gitutil.remove_worktree(repo, wt)
     return metrics
 
@@ -131,7 +139,8 @@ def build_repository(
     gitutil.run_git(dest, "config", "user.name", COMMITTER[0])
     gitutil.run_git(dest, "config", "user.email", COMMITTER[1])
     # Marker (inside .git, never committed) that lets --force safely recreate this directory later.
-    (dest / ".git" / DEMO_MARKER).write_text(f"culprit demo scenario={scenario.key}\n")
+    marker, marker_text = dest / ".git" / DEMO_MARKER, f"culprit demo scenario={scenario.key}\n"
+    marker.write_text(f"{marker_text}{UNFINISHED}\n", encoding="utf-8")
 
     today = demo_today()
     shas: list[str] = []
@@ -187,11 +196,14 @@ def build_repository(
     # The metric store path comes from the scenario's .culprit.yaml.
     import yaml
 
-    project_cfg = yaml.safe_load((dest / ".culprit.yaml").read_text())
+    project_cfg = yaml.safe_load((dest / ".culprit.yaml").read_text(encoding="utf-8"))
     history_path = dest / project_cfg["metrics_history"]
     history_path.parent.mkdir(parents=True, exist_ok=True)
     stored_runs = runs[:-1] if drop_latest_nightly else runs
-    history_path.write_text(json.dumps({"project": dest.name, "runs": stored_runs}, indent=2))
+    history_path.write_text(
+        json.dumps({"project": dest.name, "runs": stored_runs}, indent=2), encoding="utf-8"
+    )
+    marker.write_text(marker_text, encoding="utf-8")
 
     last_good_sha = shas[scenario.nightly_schedule[-2]]
     first_bad_sha = shas[scenario.nightly_schedule[-1]]

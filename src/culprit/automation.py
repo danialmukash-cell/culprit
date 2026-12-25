@@ -16,9 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import subprocess
-import sys
 import tempfile
 import time
 import uuid
@@ -31,9 +28,10 @@ from culprit.adapters.metric_store import JsonMetricStore, detect_regression
 from culprit.adapters.slack import select_notifier
 from culprit.context import load_project_config
 from culprit.models import MetricRun, RunStatus
-from culprit.service import RunManager
+from culprit.procutil import run_command
+from culprit.service import RunManager, RunNotFound
 from culprit.settings import Settings
-from culprit.tools.investigation import quote_arg, render_command
+from culprit.tools.investigation import non_finite_problem, numeric_metrics, quote_arg, render_command
 
 
 def _metric_store(repo: Path, project) -> JsonMetricStore:
@@ -56,35 +54,20 @@ def record_nightly(repo: Path | str, config: str | None = None, run_id: str | No
             command = render_command(
                 project.experiment_command, config=quote_arg(config), out=quote_arg(str(out))
             )
-            shim = Path(sys.executable).parent
-            if os.name != "nt":
-                shim = Path(tmp) / "bin"
-                shim.mkdir()
-                (shim / "python").symlink_to(sys.executable)
-
-            env = {**os.environ, "PATH": f"{shim}{os.pathsep}{os.environ.get('PATH', '')}"}
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=str(wt),
-                capture_output=True,
-                text=True,
-                timeout=project.experiment_timeout_s,
-                env=env,
-            )
+            proc = run_command(command, wt, project.experiment_timeout_s, shim_parent=Path(tmp))
             if proc.returncode != 0:
                 raise RuntimeError(
                     f"nightly evaluation failed ({proc.returncode}): {(proc.stderr or proc.stdout)[-1500:]}"
                 )
             if not out.exists():
                 raise RuntimeError("nightly evaluation produced no metrics JSON")
-            data = json.loads(out.read_text())
+            data = json.loads(out.read_text(encoding="utf-8"))
         finally:
             gitutil.remove_worktree(repo, wt)
             gitutil.prune_worktrees(repo)
-    metrics = {
-        k: float(v) for k, v in data.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
-    }
+    if problem := non_finite_problem(data, project.metric):
+        raise RuntimeError(f"nightly evaluation is unusable: {problem}")
+    metrics = numeric_metrics(data)
     if project.metric not in metrics:
         raise RuntimeError(f"metric '{project.metric}' missing from nightly output keys {sorted(metrics)}")
     now = datetime.now(timezone.utc)
@@ -109,10 +92,17 @@ def _state_path(runs_dir: Path, repo: Path) -> Path:
 def _load_state(path: Path) -> dict[str, Any]:
     if path.exists():
         try:
-            return json.loads(path.read_text())
+            return json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             pass
     return {"handled": {}}
+
+
+def _never_started(mgr: RunManager, run_id: str) -> bool:
+    try:
+        return mgr.get(run_id).status == RunStatus.QUEUED
+    except (RunNotFound, ValueError):  # deleted or unreadable: it did exist, so the window was handled
+        return False
 
 
 def check_and_trigger(
@@ -138,7 +128,7 @@ def check_and_trigger(
     state_path = _state_path(mgr.runs_dir, repo)
     state = _load_state(state_path)
     key = f"{window.last_good_run.commit[:12]}..{window.first_bad_run.commit[:12]}"
-    if key in state["handled"]:
+    if key in state["handled"] and not _never_started(mgr, state["handled"][key]):
         return {"status": "already_handled", "window": key, "run_id": state["handled"][key]}
 
     task = (
@@ -146,11 +136,12 @@ def check_and_trigger(
         f"{window.regressed_value} vs {window.baseline_value} in {window.last_good_run.run_id} "
         f"(threshold {project.regression_threshold})."
     )
+    mgr.preflight()  # a configuration error must neither leave a queued run behind nor use up the window
     record = mgr.create_run(repo, task=task)
+    mgr.start(record.run_id, background=True)
     state["handled"][key] = record.run_id
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2))
-    mgr.start(record.run_id, background=True)
+    state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
     result: dict[str, Any] = {
         "status": "started",
         "window": key,

@@ -14,7 +14,9 @@ optional test suite adds a few minutes more.
 **What was executed, and against what.** Every command and output on this page was executed on Linux
 (Python 3.10.12, git 2.34.1, 12 cores) while writing it — but not in one sitting from one directory:
 steps 1–2 in a fresh clone of `main`, steps 3–8 and the CLI section against this checkout's code from
-a scratch working directory. The two sections labelled *not verified here* were not executed.
+a scratch working directory. The section labelled *not verified here* was not executed. That was in
+September 2026 with Strands Agents 1.55.1. Culprit now requires 1.71 or later; with 1.71.0 the test
+suite and the dashboard walkthrough (steps 5–7, through its HTTP API) were repeated on Windows only.
 
 **Prerequisites:** Python ≥ 3.10 **including the `venv` module** (`requires-python` in
 `pyproject.toml`; CI covers 3.10/3.11/3.12) and git ≥ 2.28 (the demo generator runs `git init -b main`).
@@ -36,8 +38,8 @@ source .venv/bin/activate
 python -m pip install -e ".[dev]"
 ```
 
-Ends with `Successfully installed ... culprit-0.1.0 ... strands-agents-1.55.1 ...` — 102 packages
-(Strands Agents, FastAPI, pandas, scikit-learn), 1 m 12 s here.
+Ends with `Successfully installed ... culprit-0.1.0 ... strands-agents-<version> ...` — about 100
+packages (Strands Agents, FastAPI, pandas, scikit-learn), 1 m 12 s here.
 
 ## 3. Switch on the offline model
 
@@ -46,13 +48,17 @@ export CULPRIT_MODEL_PROVIDER=scripted
 ```
 
 `export` is per-shell: every terminal you open later needs this line again. Without it Culprit tries
-Amazon Bedrock and refuses to start (see Troubleshooting) — it never silently falls back.
+Amazon Bedrock and refuses to start an investigation (see Troubleshooting) — it never silently falls
+back. For a single command, `--offline` does the same: `culprit serve`, `culprit investigate` and
+`culprit resume` accept it.
 
 ## 4. Generate the demo repository
 
 ```bash
 culprit demo init
 ```
+
+(Optional: the dashboard's **churn-model** chip builds the same repository on the first click.)
 
 Builds a seven-commit ML repo in `demo/churn-model`, trains it, and records the nightly history
 (3.4 s here):
@@ -74,7 +80,8 @@ agent's answer against it.
 hashes change daily (`CULPRIT_DEMO_TODAY=2026-09-13 culprit demo init --force` reproduces the ones
 above; `2026-10-05` gives `[4/7] 0090006` instead). The metric values are stable.
 
-Re-running this command fails on purpose; use `culprit demo init --force` to rebuild.
+Re-running this command fails on purpose; use `culprit demo init --force` to rebuild. The chip never
+rebuilds: it selects the repository that exists.
 
 ## 5. Start the dashboard
 
@@ -99,7 +106,7 @@ of the start screen — click **+ New** first.
 Under the headline *"Which commit broke the model?"* click the **churn-model** chip
 (`F1 drops 0.83 → 0.66`) — it fills the repo field with your `demo/churn-model` path — then press
 **Investigate**. (The **fraud-risk** chip next to it is a *different* scenario the offline model
-cannot solve; it also needs `culprit demo init-secondary` first.)
+cannot solve. A chip marked `· create` builds its repository first, which takes a few seconds.)
 
 The timeline streams the agent's thinking and every tool call live — for this run, in order:
 `get_metric_history`, `list_commits`, four `run_experiment` calls in isolated git worktrees,
@@ -161,6 +168,10 @@ culprit clean <run_id> --delete-branch
 # ✔ removed 1 worktree(s) for run <run_id>; run files kept in .../runs/<run_id>
 ```
 
+If the run is still executing, or its fix worktree has uncommitted changes, `culprit clean` removes nothing
+and exits with code 1; `--force` removes the worktrees anyway, uncommitted changes included. When a run ends without a pull request, for example because you rejected it, its
+fix is committed on `culprit/fix-<run_id>` — leave out `--delete-branch` if you want to keep it.
+
 ## The same thing without a browser
 
 In that second terminal (venv activated, `CULPRIT_MODEL_PROVIDER=scripted` exported):
@@ -184,6 +195,10 @@ culprit resume <run_id> --approve                # or --reject / --answer "..."
 culprit show <run_id>                            # prints report.md
 ```
 
+A run whose status is `failed` is continued with `culprit resume <run_id> --retry`. If your answer
+could not be delivered (the model provider was unreachable, for example), `culprit resume` exits with
+code 1 and the run keeps waiting for it.
+
 `culprit resume` ends with `status → completed` and
 `✔ completed report: runs/<run_id>/report.md`. It works from any process — the run's Strands session is
 persisted under `runs/<run_id>/session/`, so you can also approve a CLI-started run from the dashboard
@@ -199,8 +214,7 @@ that your install is sound:
 pytest
 ```
 
-`67 passed, 1 warning in 106.03s (0:01:46)` on an idle machine here; expect several minutes on a busy
-one (the suite really trains scikit-learn models). Each test is capped at 300 s by `pytest-timeout`
+Expect `225 passed` (`224 passed, 1 skipped` on Linux and macOS) after several minutes (the suite really trains scikit-learn models). Each test is capped at 300 s by `pytest-timeout`
 (`pyproject.toml`), so on a loaded box a test can be killed by that cap — that means the machine was
 busy, not that the install is broken; re-run it idle. Do not add `-q`: `pyproject.toml`
 already sets it, and a second `-q` suppresses the summary line so you only get a row of dots.
@@ -215,7 +229,7 @@ generic, but its explanation, fix and guard test are hard-coded for the churn de
 offline policy   • integration-test fixture; knows only the churn demo   use bedrock for real runs
 ```
 
-Point it at anything else — including the **fraud-risk** chip (`culprit demo init-secondary`) — and
+Point it at anything else — including the **fraud-risk** repository — and
 you get a bisected commit and an honest refusal, verified (your SHA will differ):
 
 ```
@@ -243,7 +257,8 @@ experiment_command: "python eval.py --out {out}"
 ```
 
 `{config}` is substituted too, defaults fill in the rest (`default_config: smoke`,
-`metrics_history: nightly/metrics_history.json`, `main_branch: main`, `experiment_timeout_s: 600`);
+`metrics_history: nightly/metrics_history.json`, `main_branch: main`, `experiment_timeout_s: 600`; if the
+repository has no such branch, the default branch of `origin` and then the checked-out one is used);
 [`config/culprit.example.yaml`](../config/culprit.example.yaml) is the annotated full version. For a
 one-off you can skip the file with `culprit investigate <repo> --experiment-command "..."`.
 
@@ -286,7 +301,7 @@ as tested output.
 # Amazon Bedrock (default provider; model id defaults to the Strands default)
 export CULPRIT_MODEL_PROVIDER=bedrock AWS_REGION=<your-region>   # plus AWS_PROFILE or AWS_ACCESS_KEY_ID/…
 
-# Anthropic
+# Anthropic (default model: claude-sonnet-4-6)
 python -m pip install -e ".[anthropic]"
 export CULPRIT_MODEL_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-...
 
@@ -298,14 +313,15 @@ culprit doctor          # checks python, git, strands-agents, provider, runs dir
 ```
 
 `culprit doctor` itself does run offline — with `CULPRIT_MODEL_PROVIDER=scripted` it printed
-`✔ 3.10.12`, `✔ /usr/bin/git`, `✔ 1.55.1`, `✔ scripted (deterministic offline model)`, the resolved
+`✔ 3.10.12`, `✔ /usr/bin/git`, the Strands version, `✔ scripted (deterministic offline model)`, the resolved
 runs dir, one row per demo repo, the `offline policy` note above, and `All required checks passed.`
 
 ## Troubleshooting
 
 **`RuntimeError: no AWS credentials found for CULPRIT_MODEL_PROVIDER=bedrock`** — step 3 is missing in
 *this* shell (a second terminal does not inherit the `export`). Run
-`export CULPRIT_MODEL_PROVIDER=scripted`. Culprit never silently falls back to the offline model.
+`export CULPRIT_MODEL_PROVIDER=scripted`, or add `--offline` to the command. Culprit never silently falls
+back to the offline model.
 
 **`culprit: command not found`** — same cause, other half: the new terminal has no virtualenv. Run
 `source .venv/bin/activate` from the repository root first.
@@ -327,7 +343,7 @@ server's working directory; restart it from the repository root.
 `/opt/...`** — a system `PYTHONPATH` (ROS, conda, a system package manager) is leaking into your
 venv and breaking pytest collection. Run `env -u PYTHONPATH pytest`, or `unset PYTHONPATH`.
 
-**`pytest -q` prints only dots and no `67 passed`** — `pyproject.toml` already passes `-q`; the second
+**`pytest -q` prints only dots and no `… passed`** — `pyproject.toml` already passes `-q`; the second
 one silences the summary. Just run `pytest`.
 
 **A test in the suite fails with a `Timeout >300.0s`** — the per-test `pytest-timeout` cap in
@@ -336,7 +352,9 @@ models; re-run it on an idle machine.
 
 **A run shows `failed — the Culprit process exited while this run was executing; start a new
 investigation`** — you stopped `culprit serve` (or the CLI) mid-run. Only runs that already reached the
-approval question survive a restart; anything still executing is marked failed on the next start.
+approval question survive a restart; anything still executing is marked failed the next time
+`culprit serve` starts. Other commands never do that — but do not start a server while an investigation
+is executing in a terminal: it cannot tell that run from an abandoned one.
 
 **A run started in the CLI stops updating in the dashboard** — expected. The dashboard streams live
 only for runs it started itself; for a CLI-owned run the stream replays the recorded events and closes
@@ -348,15 +366,14 @@ import then succeeds and the app proceeds to bind port 8080). See `docs/deploy-a
 
 ## Windows (PowerShell)
 
-Same steps; only the shell syntax differs. **Not executed in this session** — this walkthrough was run
-on Linux. A recorded Windows run of the suite (Python 3.11.2, `67 passed`) is in
-`docs/evidence/release-tests.txt`.
+Same steps; only the shell syntax differs. The page above was written on Linux; on Windows 10 (Python
+3.11.2) the test suite and the dashboard walkthrough were executed. The recorded output of the suite at the
+September release is in `docs/evidence/release-tests.txt`.
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e ".[dev]"
-$env:PYTHONUTF8 = "1"
 $env:CULPRIT_MODEL_PROVIDER = "scripted"
 culprit demo init
 culprit serve

@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
+import re
 import shlex
 import shutil
-import signal
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -26,6 +26,7 @@ from culprit import gitutil
 from culprit.adapters.metric_store import detect_regression
 from culprit.context import InvestigationContext
 from culprit.models import ExperimentResult
+from culprit.procutil import run_command
 
 MAX_FILE_CHARS = 12_000
 MAX_DIFF_CHARS = 7_000
@@ -53,9 +54,31 @@ def render_command(template: str, **substitutions: str) -> str:
     return out
 
 
+def numeric_metrics(data: dict[str, Any]) -> dict[str, float]:
+    """The finite numbers of a metrics JSON object (a diverged run reports NaN or Infinity)."""
+    return {
+        k: float(v)
+        for k, v in data.items()
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    }
+
+
+def non_finite_problem(data: dict[str, Any], metric: str) -> str | None:
+    """Describe a tracked metric that was reported but is NaN or infinite."""
+    value = data.get(metric)
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"metric '{metric}' is {json.dumps(value)}, not a finite number"
+    return None
+
+
 def _tail(text: str, lines: int = 25, chars: int = 2500) -> str:
     tail = "\n".join(text.strip().splitlines()[-lines:])
     return tail[-chars:]
+
+
+def _newline(text: str) -> str:
+    """The line ending most lines of ``text`` use."""
+    return "\r\n" if text.count("\r\n") * 2 > text.count("\n") else "\n"
 
 
 class InvestigationTools:
@@ -63,7 +86,6 @@ class InvestigationTools:
 
     def __init__(self, ctx: InvestigationContext):
         self.ctx = ctx
-        self._shim_dir: Path | None = None
 
     def all(self) -> list[Any]:
         return [
@@ -135,6 +157,8 @@ class InvestigationTools:
             "metrics",
             {
                 "metric": project.metric,
+                "higher_is_better": project.higher_is_better,
+                "regression_threshold": project.regression_threshold,
                 "runs": payload["runs"],
                 "regression": payload["detected_regression"],
             },
@@ -186,10 +210,13 @@ class InvestigationTools:
         """
         fix_wt = self.ctx.fix_worktree
         if fix_wt is not None and ref == self.ctx.record.fix_branch:
-            target = fix_wt / path
-            if not target.exists():
+            target, err = self._fix_path(path)
+            if err:
+                return err
+            assert target is not None
+            if not target.is_file():
                 return {"error": f"{path} does not exist on the fix branch"}
-            content = target.read_text()
+            content = target.read_text(encoding="utf-8", errors="replace")
         else:
             try:
                 content = gitutil.read_file_at(self.ctx.repo, path, ref)
@@ -209,58 +236,6 @@ class InvestigationTools:
     # ------------------------------------------------------------------------------------------
     # Act: experiments
     # ------------------------------------------------------------------------------------------
-    def _python_shim_path(self) -> Path:
-        """A tiny bin dir mapping ``python`` to the current interpreter so target projects run in our env."""
-        if os.name == "nt":
-            return Path(sys.executable).parent
-        if self._shim_dir is None:
-            shim = self.ctx.run_dir / "bin"
-            shim.mkdir(exist_ok=True)
-            link = shim / "python"
-            if not link.exists():
-                try:
-                    link.symlink_to(sys.executable)
-                except OSError:
-                    link.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
-                    link.chmod(0o755)
-            self._shim_dir = shim
-        return self._shim_dir
-
-    def _run_command(self, command: str, cwd: Path, timeout: int) -> subprocess.CompletedProcess:
-        """Run a shell command in its own process group so a timeout kills the whole tree."""
-        env = {**os.environ}
-        env["PATH"] = f"{self._python_shim_path()}{os.pathsep}{env.get('PATH', '')}"
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        proc = subprocess.Popen(
-            command,
-            shell=True,
-            cwd=str(cwd),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True,
-                    timeout=10,
-                )
-                if proc.poll() is None:
-                    proc.kill()
-            else:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    proc.kill()
-            proc.communicate()
-            raise
-        return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
-
     def _resolve_experiment_target(self, ref: str) -> tuple[Path, str, bool]:
         """Return (working directory, sha, is_fix_branch) for a ref."""
         record = self.ctx.record
@@ -290,6 +265,9 @@ class InvestigationTools:
         """
         project = self.ctx.project
         config = config or project.default_config
+        # cmd.exe does not honour the backslash that escapes a quote, and expands %NAME% inside quotes.
+        if os.name == "nt" and re.search(r'["&|<>^%\x00-\x1f]', config):
+            return {"error": f"config {config!r} contains characters that are not allowed in a config name"}
         try:
             cwd, sha, is_fix = self._resolve_experiment_target(ref)
         except gitutil.GitError as exc:
@@ -311,7 +289,8 @@ class InvestigationTools:
         # Metrics go outside the worktree so they never end up in the fix branch's commit.
         metrics_dir = self.ctx.run_dir / "metrics"
         metrics_dir.mkdir(exist_ok=True)
-        out_path = metrics_dir / f"{sha.replace('+', '-')[:16]}-{config}-{int(time.time() * 1000)}.json"
+        config_slug = re.sub(r"[^A-Za-z0-9._-]+", "_", config)  # a config may be a path
+        out_path = metrics_dir / f"{sha.replace('+', '-')[:16]}-{config_slug}-{int(time.time() * 1000)}.json"
         command = render_command(
             project.experiment_command, config=quote_arg(config), out=quote_arg(str(out_path))
         )
@@ -321,19 +300,20 @@ class InvestigationTools:
         while attempts < 2 and metrics is None:
             attempts += 1
             try:
-                proc = self._run_command(command, cwd, timeout)
+                proc = run_command(command, cwd, timeout, shim_parent=self.ctx.run_dir)
             except subprocess.TimeoutExpired:
                 last_error = f"timed out after {timeout}s"
                 continue
             if proc.returncode != 0:
                 last_error = _tail(proc.stderr or proc.stdout)
                 continue
-            metrics = self._parse_metrics(out_path, proc.stdout)
-            if metrics is None:
+            reported = self._parse_metrics(out_path, proc.stdout)
+            if reported is None:
                 last_error = "command succeeded but produced no metrics JSON (expected a JSON object at {out} or on stdout)"
                 break  # deterministic: retrying will not help
+            metrics = numeric_metrics(reported)
             if project.metric not in metrics:
-                last_error = (
+                last_error = non_finite_problem(reported, project.metric) or (
                     f"metrics JSON does not contain the tracked metric '{project.metric}'; "
                     f"available keys: {sorted(metrics)}"
                 )
@@ -362,28 +342,20 @@ class InvestigationTools:
         return payload
 
     @staticmethod
-    def _numeric(data: Any) -> dict[str, float] | None:
-        if not isinstance(data, dict):
-            return None
-        return {
-            k: float(v) for k, v in data.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
-
-    @classmethod
-    def _parse_metrics(cls, out_path: Path, stdout: str) -> dict[str, float] | None:
+    def _parse_metrics(out_path: Path, stdout: str) -> dict[str, Any] | None:
         if out_path.exists():
             try:
-                parsed = cls._numeric(json.loads(out_path.read_text()))
-                if parsed is not None:
+                parsed = json.loads(out_path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
                     return parsed
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):  # not JSON or not UTF-8
                 pass
         for line in reversed(stdout.strip().splitlines()):
             line = line.strip()
             if line.startswith("{") and line.endswith("}"):
                 try:
-                    parsed = cls._numeric(json.loads(line))
-                    if parsed is not None:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
                         return parsed
                 except json.JSONDecodeError:
                     continue
@@ -407,16 +379,14 @@ class InvestigationTools:
             return {"branch": record.fix_branch, "worktree": record.fix_worktree, "already_started": True}
         branch = branch_name or f"culprit/fix-{record.run_id}"
         wt = self.ctx.run_dir / "fix"
-        base = self.ctx.project.main_branch
         try:
-            gitutil.resolve_sha(self.ctx.repo, base)
-        except gitutil.GitError:
-            base = "HEAD"
-        try:
+            project = self.ctx.project
+            configured = "main_branch" in project.model_fields_set
+            base = gitutil.resolve_base_branch(self.ctx.repo, project.main_branch, configured)
             gitutil.add_worktree(self.ctx.repo, wt, base, new_branch=branch)
         except gitutil.GitError as exc:
             return {"error": str(exc)}
-        record.fix_branch, record.fix_worktree = branch, str(wt)
+        record.fix_branch, record.fix_worktree, record.base_branch = branch, str(wt), base
         self.ctx.save()
         self.ctx.emit("fix_started", {"branch": branch, "base": base})
         return {"branch": branch, "base": base, "worktree": str(wt), "already_started": False}
@@ -448,8 +418,15 @@ class InvestigationTools:
         assert target is not None
         if not target.exists():
             return {"error": f"{path} does not exist on the fix branch (use write_file to create files)"}
-        original = target.read_text()
-        count = original.count(old_text)
+        try:
+            raw = target.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return {"error": f"{path} is not UTF-8 text; editing it would damage it"}
+        original = raw.replace("\r\n", "\n")  # what read_file shows
+        old_text, new_text = old_text.replace("\r\n", "\n"), new_text.replace("\r\n", "\n")
+        # Search the raw text, so that every line outside the match keeps its own line ending.
+        matches = list(re.finditer(r"\r?\n".join(map(re.escape, old_text.split("\n"))), raw))
+        count = len(matches)
         if count == 0:
             close = difflib.get_close_matches(
                 old_text.strip().splitlines()[0] if old_text.strip() else "",
@@ -468,7 +445,9 @@ class InvestigationTools:
         if old_text == new_text:
             return {"error": "old_text and new_text are identical; nothing to change"}
         updated = original.replace(old_text, new_text, 1)
-        target.write_text(updated)
+        start, end = matches[0].span()
+        newline = _newline(raw[start:end] if "\n" in old_text else raw)
+        target.write_bytes((raw[:start] + new_text.replace("\n", newline) + raw[end:]).encode("utf-8"))
         diff = "".join(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
@@ -496,7 +475,10 @@ class InvestigationTools:
             return {"error": "refusing to write inside .git"}
         existed = target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        text = content
+        if existed and _newline(target.read_bytes().decode("utf-8", errors="replace")) == "\r\n":
+            text = content.replace("\r\n", "\n").replace("\n", "\r\n")
+        target.write_bytes(text.encode("utf-8"))
         self.ctx.emit("write", {"path": path, "created": not existed, "lines": content.count("\n") + 1})
         return {"path": path, "created": not existed, "branch": self.ctx.record.fix_branch}
 
@@ -509,7 +491,12 @@ class InvestigationTools:
         cwd = self.ctx.fix_worktree or self.ctx.repo
         started = time.time()
         try:
-            proc = self._run_command(project.test_command, cwd, min(project.experiment_timeout_s, 900))
+            proc = run_command(
+                project.test_command,
+                cwd,
+                min(project.experiment_timeout_s, 900),
+                shim_parent=self.ctx.run_dir,
+            )
         except subprocess.TimeoutExpired:
             return {"passed": False, "error": "tests timed out"}
         output = _tail((proc.stdout or "") + "\n" + (proc.stderr or ""), lines=40, chars=3500)
@@ -546,11 +533,15 @@ class InvestigationTools:
                 gitutil.commit_all(wt, title)
             except gitutil.GitError as exc:
                 return {"error": f"could not commit fix: {exc}"}
-        base = self.ctx.project.main_branch
         try:
+            # Again, because the branch can have been renamed while the run waited for a human.
+            base = gitutil.resolve_base_branch(
+                self.ctx.repo, record.base_branch or self.ctx.project.main_branch
+            )
+            record.base_branch = base
             changed = gitutil.run_git(self.ctx.repo, "diff", "--name-only", f"{base}...{record.fix_branch}")
-        except gitutil.GitError:
-            changed = ""
+        except gitutil.GitError as exc:
+            return {"error": f"could not compare the fix branch with its base branch: {exc}"}
         if not changed.strip():
             return {
                 "error": "the fix branch has no changes compared to the main branch; make and verify a fix first"

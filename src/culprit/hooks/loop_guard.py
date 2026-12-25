@@ -4,7 +4,8 @@ Real models occasionally re-issue the same call when a result surprises them, or
 the point of usefulness. Both waste budget (experiments are expensive) and can prevent a run from ever
 finishing. This hook cancels a tool call that repeats an identical earlier call more than
 ``max_repeats`` times, and cancels everything once ``max_tool_calls`` is reached — in both cases with
-an instruction the model can act on (use the earlier result / wrap up and report).
+an instruction the model can act on (use the earlier result / wrap up and report). The total is counted
+per run, over the calls recorded in its event log, so pausing for a human does not reset it.
 """
 
 from __future__ import annotations
@@ -17,6 +18,8 @@ from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 
 from culprit.context import InvestigationContext
 
+REPORT_TOOL = "IncidentReport"  # the structured-output tool is never a loop
+
 
 class LoopGuardHook(HookProvider):
     def __init__(self, ctx: InvestigationContext, max_repeats: int = 3, max_tool_calls: int = 60):
@@ -24,10 +27,20 @@ class LoopGuardHook(HookProvider):
         self.max_repeats = max_repeats
         self.max_tool_calls = max_tool_calls
         self._seen: dict[str, int] = {}
-        self._calls = 0
+        self._call_ids = self._recorded_call_ids()
 
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
         registry.add_callback(BeforeToolCallEvent, self.before_tool_call)
+
+    def _recorded_call_ids(self) -> set[str]:
+        path = self.ctx.run_dir / "events.jsonl"
+        if not path.exists():
+            return set()
+        with path.open(encoding="utf-8", errors="replace") as fh:
+            events = [json.loads(line) for line in fh if line.strip()]
+        return {
+            e["data"]["id"] for e in events if e["kind"] == "tool_start" and e["data"]["tool"] != REPORT_TOOL
+        }
 
     @staticmethod
     def _fingerprint(name: str, tool_input: dict[str, Any]) -> str:
@@ -36,11 +49,12 @@ class LoopGuardHook(HookProvider):
 
     def before_tool_call(self, event: BeforeToolCallEvent) -> None:
         name = event.tool_use["name"]
-        if name == "IncidentReport":  # the structured-output tool is never a loop
+        if name == REPORT_TOOL:
             return
-        self._calls += 1
-        if self._calls > self.max_tool_calls:
-            self.ctx.emit("loop_guard", {"reason": "max_tool_calls", "tool": name, "calls": self._calls})
+        self._call_ids.add(event.tool_use["toolUseId"])  # a set: an approved call is seen again on resume
+        calls = len(self._call_ids)
+        if calls > self.max_tool_calls:
+            self.ctx.emit("loop_guard", {"reason": "max_tool_calls", "tool": name, "calls": calls})
             event.cancel_tool = (
                 f"Tool-call limit reached ({self.max_tool_calls}). Do not call more tools: summarize what you "
                 "established (culprit or narrowest commit range, evidence, whether a fix was verified) and finish."

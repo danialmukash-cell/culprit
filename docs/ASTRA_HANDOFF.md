@@ -9,7 +9,7 @@ every number comes from a command that ran in this repository.
 # Repository status
 
 **PARTIAL.** The product is complete and verified end to end with the deterministic offline policy
-(67 tests, CLI, dashboard, autonomous trigger, evaluator; the AgentCore entrypoint is *not* covered). The project's
+(225 tests, CLI, dashboard, autonomous trigger, evaluator; the AgentCore entrypoint only with a stub SDK). The project's
 central claim — a *real* model solving the unseen fraud-risk regression — is implemented and scored by
 an evaluator that cannot be fooled by a fabricated report, but **has not been executed**: the build
 environment had no route to any AWS endpoint and no real AWS credentials (`docs/evidence/aws-access-attempt.md`).
@@ -70,7 +70,7 @@ The `ScriptedModel` is a deterministic offline integration-test policy. Its bise
 explanation, fix and guard test are hard-coded for this churn repository. **It proves the machinery,
 not LLM generalization.** On any other repository it stops after bisection and says so.
 
-Dashboard: `CULPRIT_MODEL_PROVIDER=scripted culprit serve --open`, click *Use demo repo* → *Investigate*.
+Dashboard: `CULPRIT_MODEL_PROVIDER=scripted culprit serve --open`, click *churn-model* → *Investigate*.
 
 # Real Bedrock demo command
 
@@ -98,7 +98,7 @@ root cause, patch, or any evaluator ground truth; the evaluator uses ground trut
 ends. It then re-measures the fix branch and re-runs the project's tests itself and writes
 `runs/<run-id>/evaluation.json`. `success` requires: completed ∧ correct culprit ∧ culprit *and* its
 parent measured by the agent's own experiments ∧ evaluator-measured metric recovery ∧ project tests
-pass on the fix branch. Exit code 0 on success, 2 otherwise.
+pass on the fix branch ∧ a new test file ∧ the pull request opened. Exit code 0 on success, 2 otherwise.
 
 # Fraud evaluation result
 
@@ -137,7 +137,7 @@ starts one investigation for that good→bad window, waits) → the run pauses a
 notifies (Slack webhook if `SLACK_WEBHOOK_URL`, otherwise `runs/<run-id>/notifications.jsonl`) and exits
 with status 3, printing `culprit resume <run-id> --approve`. Running `culprit watch --once` again reports
 *already handled* (state in `runs/_watch/`). Without `--once` it polls every `--interval` seconds.
-`.github/workflows/nightly-culprit.yml` is the same chain as a scheduled Actions job (example; YAML
+`examples/github-actions/nightly-culprit.yml` is the same chain as a scheduled Actions job (example; YAML
 validated, never executed — a CI job has no human to click, so it uses `--auto-approve` and the PR review
 becomes the approval).
 

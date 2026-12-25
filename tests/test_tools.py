@@ -102,7 +102,8 @@ def test_run_experiment_caches_and_detects_regression(tools: InvestigationTools,
     # commit "healthy".
     assert again["value"] == good["value"]
     assert again["tracked_metric"] == tools.ctx.project.metric
-    emitted = [json.loads(line) for line in (tools.ctx.run_dir / "events.jsonl").read_text().splitlines()]
+    events = (tools.ctx.run_dir / "events.jsonl").read_text(encoding="utf-8")
+    emitted = [json.loads(line) for line in events.splitlines()]
     cached_events = [e for e in emitted if e["kind"] == "experiment" and e["data"].get("cached")]
     assert cached_events and cached_events[-1]["data"]["value"] == good["value"]
     assert tools.run_experiment("does-not-exist")["error"]
