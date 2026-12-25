@@ -25,7 +25,8 @@ from strands.types.tools import ToolContext
 from culprit import gitutil
 from culprit.adapters.metric_store import detect_regression
 from culprit.context import InvestigationContext
-from culprit.models import ExperimentResult
+from culprit.evidence import NO_COMMIT, WIP, measured_section, proven_commits, pull_request_refusal
+from culprit.models import ExperimentResult, RecordedRegression, TestRun
 from culprit.procutil import run_command
 
 MAX_FILE_CHARS = 12_000
@@ -151,6 +152,13 @@ class InvestigationTools:
                 "regressed_value": window.regressed_value,
                 "delta": window.delta,
             }
+            self.ctx.record.regression = RecordedRegression(
+                last_good_commit=window.last_good_run.commit,
+                first_bad_commit=window.first_bad_run.commit,
+                baseline_value=window.baseline_value,
+                regressed_value=window.regressed_value,
+            )
+            self.ctx.save()
         else:
             payload["detected_regression"] = None
         self.ctx.emit(
@@ -241,7 +249,7 @@ class InvestigationTools:
         record = self.ctx.record
         fix_wt = self.ctx.fix_worktree
         if fix_wt is not None and ref in {record.fix_branch, "fix", "fix-branch"}:
-            return fix_wt, gitutil.resolve_sha(fix_wt, "HEAD") + "+wip", True
+            return fix_wt, gitutil.resolve_sha(fix_wt, "HEAD") + WIP, True
         sha = gitutil.resolve_sha(self.ctx.repo, ref)
         wt = self.ctx.worktrees_dir / sha[:12]
         if wt.exists() and not (wt / ".git").exists():  # half-created directory from an interrupted run
@@ -297,6 +305,7 @@ class InvestigationTools:
         timeout = min(project.experiment_timeout_s, self.ctx.settings.experiment_timeout_s)
 
         attempts, last_error, metrics, started = 0, "", None, time.time()
+        diverged = False
         while attempts < 2 and metrics is None:
             attempts += 1
             try:
@@ -313,6 +322,7 @@ class InvestigationTools:
                 break  # deterministic: retrying will not help
             metrics = numeric_metrics(reported)
             if project.metric not in metrics:
+                diverged = non_finite_problem(reported, project.metric) is not None
                 last_error = non_finite_problem(reported, project.metric) or (
                     f"metrics JSON does not contain the tracked metric '{project.metric}'; "
                     f"available keys: {sorted(metrics)}"
@@ -330,6 +340,8 @@ class InvestigationTools:
             duration_s=duration,
             note=note,
             stderr_tail="" if metrics is not None else last_error,
+            diverged=diverged,
+            after_edits=len(self.ctx.record.fix_edits) if is_fix else 0,
         )
         self.ctx.record.experiments.append(result)
         self.ctx.save()
@@ -384,12 +396,19 @@ class InvestigationTools:
             configured = "main_branch" in project.model_fields_set
             base = gitutil.resolve_base_branch(self.ctx.repo, project.main_branch, configured)
             gitutil.add_worktree(self.ctx.repo, wt, base, new_branch=branch)
+            record.base_sha = gitutil.resolve_sha(wt, "HEAD")
         except gitutil.GitError as exc:
             return {"error": str(exc)}
         record.fix_branch, record.fix_worktree, record.base_branch = branch, str(wt), base
         self.ctx.save()
         self.ctx.emit("fix_started", {"branch": branch, "base": base})
-        return {"branch": branch, "base": base, "worktree": str(wt), "already_started": False}
+        return {
+            "branch": branch,
+            "base": base,
+            "base_sha": record.base_sha[:12],
+            "worktree": str(wt),
+            "already_started": False,
+        }
 
     def _fix_path(self, path: str) -> tuple[Path | None, dict | None]:
         wt = self.ctx.fix_worktree
@@ -399,6 +418,12 @@ class InvestigationTools:
         if wt.resolve() not in target.parents and target != wt.resolve():
             return None, {"error": "path escapes the repository"}
         return target, None
+
+    def _record_edit(self, target: Path) -> None:
+        assert self.ctx.fix_worktree is not None
+        path = target.relative_to(self.ctx.fix_worktree.resolve()).as_posix()
+        self.ctx.record.fix_edits.append(path)
+        self.ctx.save()
 
     @tool
     def edit_file(self, path: str, old_text: str, new_text: str) -> dict:
@@ -448,6 +473,7 @@ class InvestigationTools:
         start, end = matches[0].span()
         newline = _newline(raw[start:end] if "\n" in old_text else raw)
         target.write_bytes((raw[:start] + new_text.replace("\n", newline) + raw[end:]).encode("utf-8"))
+        self._record_edit(target)
         diff = "".join(
             difflib.unified_diff(
                 original.splitlines(keepends=True),
@@ -479,6 +505,7 @@ class InvestigationTools:
         if existed and _newline(target.read_bytes().decode("utf-8", errors="replace")) == "\r\n":
             text = content.replace("\r\n", "\n").replace("\n", "\r\n")
         target.write_bytes(text.encode("utf-8"))
+        self._record_edit(target)
         self.ctx.emit("write", {"path": path, "created": not existed, "lines": content.count("\n") + 1})
         return {"path": path, "created": not existed, "branch": self.ctx.record.fix_branch}
 
@@ -498,7 +525,9 @@ class InvestigationTools:
                 shim_parent=self.ctx.run_dir,
             )
         except subprocess.TimeoutExpired:
+            self._record_tests(passed=False)
             return {"passed": False, "error": "tests timed out"}
+        self._record_tests(passed=proc.returncode == 0)
         output = _tail((proc.stdout or "") + "\n" + (proc.stderr or ""), lines=40, chars=3500)
         result = {
             "passed": proc.returncode == 0,
@@ -509,6 +538,12 @@ class InvestigationTools:
         self.ctx.emit("tests", result)
         return result
 
+    def _record_tests(self, passed: bool) -> None:
+        if self.ctx.fix_worktree is None:  # a run on the main checkout says nothing about the fix
+            return
+        self.ctx.record.fix_tests = TestRun(passed=passed, after_edits=len(self.ctx.record.fix_edits))
+        self.ctx.save()
+
     # ------------------------------------------------------------------------------------------
     # Deliver (consequential actions — guarded by the approval hook)
     # ------------------------------------------------------------------------------------------
@@ -516,17 +551,22 @@ class InvestigationTools:
     def open_pull_request(self, title: str, body: str) -> dict:
         """Commit the fix branch and open a pull request against the main branch.
 
+        Refused unless the final code on the fix branch was measured, is better than the code it started
+        from by at least the regression threshold, and passes the project's tests.
         This is a consequential action: it pauses for human approval before executing. Include the
-        root cause, the evidence (metric before/after, experiments) and the fix in ``body`` (Markdown).
+        root cause, the evidence (metric before/after, experiments) and the fix in ``body`` (Markdown);
+        a section with the recorded measurements is added to it.
 
         Args:
             title: Pull request title.
             body: Pull request description in Markdown.
         """
+        if refusal := pull_request_refusal(self.ctx):
+            return {"error": refusal}
         record = self.ctx.record
         wt = self.ctx.fix_worktree
-        if not record.fix_branch or wt is None or not wt.exists():
-            return {"error": "no fix branch: call start_fix and make changes first"}
+        assert record.fix_branch is not None and wt is not None
+        body = f"{body.rstrip()}\n\n{measured_section(self.ctx)}"
         status = gitutil.run_git(wt, "status", "--porcelain")
         if status:
             try:
@@ -568,6 +608,8 @@ class InvestigationTools:
             channel: Channel name, e.g. "#ml-alerts".
             message: Plain-text message (keep it under ~600 characters).
         """
+        if not proven_commits(self.ctx):
+            message = f"{message}\n{NO_COMMIT}"
         try:
             result = self.ctx.notifier.send(channel, message)
         except Exception as exc:

@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 
 from pydantic import AfterValidator, BaseModel, Field, WithJsonSchema, field_validator
+from pydantic.json_schema import SkipJsonSchema
 
 
 def utcnow_iso() -> str:
@@ -86,6 +87,8 @@ class ExperimentResult(BaseModel):
     cached: bool = False
     note: str = ""
     stderr_tail: str = ""
+    diverged: bool = False  # the run finished, but the tracked metric is NaN or infinite
+    after_edits: int = 0  # on the fix branch: how many of the run's edits this experiment includes
     started_at: str = Field(default_factory=utcnow_iso)
 
     @field_validator("metrics", mode="before")
@@ -95,6 +98,15 @@ class ExperimentResult(BaseModel):
         if isinstance(value, dict):
             return {k: v for k, v in value.items() if v is not None}
         return value
+
+
+class TestRun(BaseModel):
+    """The last run of the project's tests on the fix branch."""
+
+    __test__ = False  # not a pytest class
+
+    passed: bool
+    after_edits: int
 
 
 # ------------------------------------------------------------------------------------------------
@@ -120,11 +132,15 @@ class EvidenceItem(BaseModel):
         ...,
         description="Value of the tracked metric measured for this ref; NaN if it was not a finite number",
     )
-    verdict: Literal["good", "bad", "fixed"]
+    verdict: Literal["good", "bad", "fixed", "unclear"]
+    config: SkipJsonSchema[str] = ""
 
 
 class IncidentReport(BaseModel):
-    """Structured post-mortem produced at the end of every investigation."""
+    """Structured post-mortem produced at the end of every investigation.
+
+    The model drafts it; ``culprit.evidence.settle_report`` then replaces what the run has recorded.
+    """
 
     title: str = Field(
         ..., description="One-line headline, e.g. 'F1 regression caused by categorical encoding refactor'"
@@ -137,8 +153,12 @@ class IncidentReport(BaseModel):
     recovered_value: FiniteOrNone = Field(
         None, description="Metric value measured on the fix branch, if a fix was verified"
     )
-    culprit_commit: str = Field(..., description="Short sha of the commit that introduced the regression")
-    culprit_subject: str = Field(..., description="Commit subject line of the culprit")
+    culprit_commit: str | None = Field(
+        None,
+        description="Short sha of the commit that introduced the regression; null unless you measured that "
+        "commit and its parent and the metric got worse between them",
+    )
+    culprit_subject: str | None = Field(None, description="Commit subject line of the culprit")
     root_cause: str = Field(..., description="2-4 sentence explanation of the mechanism of the regression")
     evidence: list[EvidenceItem] = Field(
         default_factory=list, description="Experiments that support the conclusion"
@@ -153,6 +173,8 @@ class IncidentReport(BaseModel):
     follow_ups: list[str] = Field(
         default_factory=list, description="Recommended follow-up actions for the team"
     )
+    # Filled in by the code, so the model does not get to see it.
+    not_proven: SkipJsonSchema[list[str]] = Field(default_factory=list)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -175,6 +197,15 @@ class PendingInterrupt(BaseModel):
     reason: Any = None
 
 
+class RecordedRegression(BaseModel):
+    """The good->bad step that the metric history shows."""
+
+    last_good_commit: str
+    first_bad_commit: str
+    baseline_value: FiniteOrNone
+    regressed_value: FiniteOrNone
+
+
 class RunRecord(BaseModel):
     """Persisted state of one investigation (``runs/<run_id>/run.json``)."""
 
@@ -188,10 +219,14 @@ class RunRecord(BaseModel):
     auto_approve: bool = False
     task: str = ""
     warnings: list[str] = Field(default_factory=list)
+    regression: RecordedRegression | None = None
     experiments: list[ExperimentResult] = Field(default_factory=list)
     fix_branch: str | None = None
     fix_worktree: str | None = None
     base_branch: str | None = None  # what the fix branch was created from
+    base_sha: str | None = None
+    fix_edits: list[str] = Field(default_factory=list)  # files changed on the fix branch, one entry per edit
+    fix_tests: TestRun | None = None
     pending_interrupts: list[PendingInterrupt] = Field(default_factory=list)
     human_responses: list[dict[str, Any]] = Field(default_factory=list)
     report: IncidentReport | None = None

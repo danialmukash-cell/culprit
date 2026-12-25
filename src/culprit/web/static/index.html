@@ -242,6 +242,8 @@
   .ask-h { display: flex; align-items: center; gap: 10px; padding: 13px 18px; background: var(--warn-bg);
            color: var(--warn); font-weight: 700; font-size: 15px; }
   .ask-b { padding: 16px 18px; }
+  .ask-facts h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin-bottom: 4px; }
+  .ask-facts ul { margin: 0 0 12px; padding-left: 20px; }
   .ask-title { font-size: 15px; font-weight: 650; margin-bottom: 10px; }
   .ask-body { position: relative; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--bg);
               padding: 12px 14px 22px; max-height: 320px; overflow: auto;
@@ -558,11 +560,11 @@
     const awaiting = record && record.status === 'awaiting_human' && S.interrupts.length;
     const decided = S.decided;
     st.detect = S.regression ? 'done' : (record && record.status === 'queued' ? 'idle' : 'active');
-    if (S.regression) st.prove = culprit ? 'done' : (S.candidates ? 'active' : 'idle');
+    if (S.regression) st.prove = culprit ? 'done' : S.report ? 'fail' : (S.candidates ? 'active' : 'idle');
     const fix = fixState();
     if (culprit) st.fix = fix === 'fixed' || (fix === 'measured' && !runIsLive()) ? 'done' : (S.fixBranch ? 'active' : 'idle');
     if (awaiting) st.approve = 'wait';
-    else if (decided || S.pr || S.report) st.approve = 'done';
+    else if (decided || S.pr) st.approve = 'done';
     if (S.pr && S.pr.url) st.ship = (S.report || (record && record.status === 'completed')) ? 'done' : 'active';
     else if (st.approve === 'done' && record && record.status !== 'completed') st.ship = 'active';
     if (record && record.status === 'failed') {
@@ -597,7 +599,10 @@
     if (!S.regression) return null;
     const at = (commit) => experimentsOn(commit, 'ok').filter(e => typeof e.value === 'number').slice(-1)[0];
     const g = at(S.regression.last_good_commit), b = at(S.regression.first_bad_commit);
-    return g && b ? { good: g.value, bad: b.value } : null;
+    if (!g || !b) return null;
+    // Both ends measure the same: the regression is not in these commits, or this config does not show it.
+    const drop = S.higherIsBetter === false ? b.value - g.value : g.value - b.value;
+    return drop >= (S.threshold || 0) - 1e-9 ? { good: g.value, bad: b.value } : null;
   }
   function verdictFor(v) {
     const c = calibration();
@@ -621,9 +626,10 @@
   }
   function boardCulprit() {
     if (!S.candidates) return null;
-    const states = S.candidates.map(c => stateOf(c.sha));
-    for (let i = 0; i < states.length; i++) if (states[i] === 'bad' && (i === 0 || states[i - 1] === 'good')) return short(S.candidates[i].sha);
-    return null;
+    const proven = S.candidates.find((c, i) => stateOf(c.sha) === 'bad' && (c.parents
+      ? c.parents.length && c.parents.every(p => stateOf(p) === 'good')
+      : i === 0 || stateOf(S.candidates[i - 1].sha) === 'good'));  // recorded before the event held parents
+    return proven ? short(proven.sha) : null;
   }
   const culpritSha = () => (S.report ? S.report.culprit_commit : boardCulprit());
   function fixExperiment() { return S.experiments.filter(e => S.fixBranch && e.ref === S.fixBranch && e.status === 'ok').slice(-1)[0]; }
@@ -654,8 +660,9 @@
       `<div class="mv broke"><span class="n">${reg ? fmt(reg.regressed_value) : '—'}</span>
          <span class="c">${ico('alert')} broken</span></div>`,
       recovered != null
-        ? `<span class="flow-arrow">${ico('arrow')}</span>
-           <div class="mv fixed"><span class="n">${fmt(recovered)}</span><span class="c">${ico('check')} after fix</span></div>`
+        ? `<span class="flow-arrow">${ico('arrow')}</span>${!fx || fixState() === 'fixed'
+          ? `<div class="mv fixed"><span class="n">${fmt(recovered)}</span><span class="c">${ico('check')} after fix</span></div>`
+          : `<div class="mv pending"><span class="n">${fmt(recovered)}</span><span class="c">fix not proven</span></div>`}`
         : `<span class="flow-arrow">${ico('arrow')}</span>
            <div class="mv pending"><span class="n">?</span><span class="c">after fix</span></div>`,
     ].join('');
@@ -666,7 +673,7 @@
     const rows = [];
     rows.push(culprit
       ? `<div class="amrow">${ico('commit')}<div>Broken by <b><code>${esc(short(culprit))}</code></b>${cand ? ` — ${esc(cand.subject)}` : ''}${cand ? ` <span style="color:var(--muted)">· ${esc(cand.author)}</span>` : ''}</div></div>`
-      : `<div class="amrow">${ico('search')}<div>Looking for the commit that caused it…</div></div>`);
+      : `<div class="amrow">${ico('search')}<div>${rep ? 'No commit is proven by the measurements' : 'Looking for the commit that caused it…'}</div></div>`);
     if (S.fixBranch) rows.push(`<div class="amrow">${ico('branch')}<div>Fix on <b><code>${esc(S.fixBranch)}</code></b>${
       fixState() === 'fixed' ? ` — metric recovered` : ''}${S.testsPassed === true ? `, test suite green` : S.testsPassed === false ? `, <span style="color:var(--bad)">tests failing</span>` : ''}</div></div>`);
     rows.push(`<div class="amrow">${ico('flask')}<div><b>${spent}</b> experiment${spent === 1 ? '' : 's'} actually re-run${
@@ -688,8 +695,12 @@
       // The approval card right above already says this loudly; a second banner is noise.
       strip.className = ''; strip.innerHTML = '';
     } else if (record && record.status === 'completed' && rep) {
-      strip.className = 'verdict-strip ok';
-      strip.innerHTML = `${ico('shield', 'lg')}<span class="grow">Proved, fixed and verified — ${esc(rep.confidence)} confidence</span>`;
+      const [ok, said] = !rep.culprit_commit ? [false, 'No commit is proven']
+        : (rep.not_proven || []).length ? [false, 'Commit proven, fix not verified']
+        : rep.recovered_value == null ? [true, 'Commit proven, no fix made']
+        : [true, `${rep.pull_request ? 'Proved, fixed and verified' : 'Proved and fixed, no pull request'}`];
+      strip.className = `verdict-strip ${ok ? 'ok' : 'warn'}`;
+      strip.innerHTML = `${ico(ok ? 'shield' : 'alert', 'lg')}<span class="grow">${said} — ${esc(rep.confidence)} confidence</span>`;
     } else if (record && (record.status === 'running' || record.status === 'reporting' || record.status === 'queued')) {
       strip.className = 'verdict-strip';
       strip.innerHTML = `<span class="spin"></span><span class="grow" style="color:var(--text-2); font-weight:600">${
@@ -702,7 +713,9 @@
     const r = S.report, slot = $('reportSlot');
     if (!r) { slot.innerHTML = ''; return; }
     const files = (r.files_changed || []).map(f => `<span class="chip">${esc(f)}</span>`).join('');
+    const gaps = (r.not_proven || []).map(g => `<li>${esc(g)}</li>`).join('');
     slot.innerHTML = `<div class="rep">
+      ${gaps ? `<section>${ico('alert')}<div><h3>Not proven</h3><ul>${gaps}</ul></div></section>` : ''}
       <section>${ico('info')}<div><h3>Why it broke</h3><p>${esc(r.root_cause)}</p></div></section>
       <section>${ico('wrench')}<div><h3>What Culprit changed</h3><p>${esc(r.fix_summary)}</p>
         <div class="files">${files}${r.guard_test ? `<span class="chip good">${ico('shield')}guard test: ${esc(r.guard_test)}</span>` : ''}</div></div></section>
@@ -760,7 +773,8 @@
         `<circle class="pt fix" cx="${fxX.toFixed(1)}" cy="${fxY.toFixed(1)}" r="4.5"/>` +
         `<circle class="hit" tabindex="0" role="img" aria-label="fix branch · ${esc(metric)} ${fmt(fx.value)}" cx="${
           fxX.toFixed(1)}" cy="${fxY.toFixed(1)}" r="13" data-tip="fix branch · ${esc(metric)} ${fmt(fx.value)}"/>`;
-      labels += `<text class="lbl" x="${Math.min(fxX + 7, W).toFixed(1)}" y="${(fxY - 9).toFixed(1)}" text-anchor="end" style="fill:var(--good)">fixed ${fmt(fx.value)}</text>`;
+      labels += `<text class="lbl" x="${Math.min(fxX + 7, W).toFixed(1)}" y="${(fxY - 9).toFixed(1)}" text-anchor="end" style="fill:var(--${
+        fixState() === 'fixed' ? 'good' : 'muted'})">${fixState() === 'fixed' ? 'fixed' : 'fix branch'} ${fmt(fx.value)}</text>`;
     }
     svg.innerHTML = `<path class="area" d="${areaD}"/><path class="line" d="${pathD}"/>${fixMark}${pts}${labels}`;
     $('sparkCap').innerHTML = `<span>${esc(String(nights[0].timestamp).slice(0, 10))}</span>
@@ -803,14 +817,13 @@
         <span class="val">${v != null ? esc(record.metric) + ' ' + fmt(v) : ''}</span>
         ${(CMT_CHIP[st] || CMT_CHIP.untested)()}</div>`;
     }).join('');
-    const cal = calibration();
     const edge = (dir, label, sha, val) => `<div class="edge ${dir}">${ico(dir === 'top' ? 'check' : 'x')}
       <span>${label}</span><span class="sha">${esc(short(sha))}</span>
       ${val != null ? `<span style="margin-left:auto" class="chip ${dir === 'top' ? 'good' : 'bad'}">${esc(record.metric)} ${fmt(val)}</span>` : ''}</div>`;
     const fx = fixExperiment();
     $('commitsBody').innerHTML =
-      edge('top', 'last known good', S.boundaries.good, cal ? cal.good : null) + rows +
-      edge('bot', 'first known bad', S.boundaries.bad, cal ? cal.bad : null) +
+      edge('top', 'last known good', S.boundaries.good, measuredAt(S.boundaries.good)) + rows +
+      edge('bot', 'first known bad', S.boundaries.bad, measuredAt(S.boundaries.bad)) +
       (S.fixBranch ? `<div class="edge bot">${ico('branch')}<span>fix branch</span>
         <span class="sha">${esc(S.fixBranch)}</span>
         <span style="margin-left:auto">${fixState() === 'fixed'
@@ -831,7 +844,7 @@
             <td class="num">${e.cached ? 'cached' : e.duration_s + 's'}</td>
             <td style="color:var(--muted)">${esc(e.note || '')}</td></tr>`;
         }).join('')}</table></div></details>` : '');
-    const tested = S.candidates.filter(c => ['good', 'bad', 'culprit'].includes(stateOf(c.sha)) || (culprit && c.sha.startsWith(culprit))).length;
+    const tested = S.candidates.filter(c => ['good', 'bad', 'measured'].includes(stateOf(c.sha)) || (culprit && c.sha.startsWith(culprit))).length;
     $('commitsSub').innerHTML = `<span>${tested} of ${S.candidates.length} re-run</span>`;
   }
 
@@ -986,6 +999,9 @@
           <span class="chip warn">${esc(reason.tool || intr.name)}</span></div>
         <div class="ask-b">
           <div class="ask-title">${esc(reason.summary || 'Approve this action?')}</div>
+          ${reason.measured ? `<div class="ask-facts"><h3>Measured by Culprit</h3><ul>${
+            reason.measured.map(line => `<li>${esc(line).replace(/`([^`]+)`/g, '<code>$1</code>')}</li>`).join('')}</ul>
+            <h3>Written by the model</h3></div>` : ''}
           <div class="ask-body">${input.body ? md(input.body) : `<pre>${esc(JSON.stringify(input, null, 2))}</pre>`}</div>
         </div>
         <div class="ask-acts">

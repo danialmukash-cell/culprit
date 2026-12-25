@@ -145,4 +145,4 @@ def test_clean_when_the_target_repository_is_gone(manager: RunManager, repo, tmp
     assert Path(record.fix_worktree).exists()
     result = CliRunner().invoke(app, ["clean", record.run_id, "--force", "--delete-branch"])
     assert result.exit_code == 0, result.exception
-    assert "removed 1 worktree" in result.output and not Path(record.fix_worktree).exists()
+    assert "removed 2 worktree" in result.output and not Path(record.fix_worktree).exists()

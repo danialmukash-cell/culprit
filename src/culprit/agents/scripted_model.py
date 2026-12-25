@@ -26,6 +26,7 @@ from strands.types.content import Messages
 from strands.types.streaming import StreamEvent
 from strands.types.tools import ToolSpec
 
+from culprit.adapters.metric_store import is_worse
 from culprit.demo import project as demo_project
 
 T = TypeVar("T", bound=BaseModel)
@@ -269,6 +270,13 @@ class GoldenPathPolicy:
                 [ToolCall("run_experiment", {"ref": bad, "note": "calibration: first bad"})],
             )
         good_v, bad_v = exps[good], exps[bad]
+        threshold = history.result["regression_threshold"]
+        if not is_worse(good_v, bad_v, history.result["higher_is_better"], threshold):
+            return AssistantTurn(
+                f"There is nothing to bisect: both ends of the window measure the same today ({self.metric} {good_v} "
+                f"and {bad_v}, threshold {threshold}). The cause may lie outside the code (data, environment), or "
+                "this config does not show it. I name no commit."
+            )
 
         def is_bad(v: float) -> bool:
             return abs(v - bad_v) < abs(v - good_v)
@@ -360,10 +368,12 @@ class GoldenPathPolicy:
                 "Everything is verified. Opening a pull request for human review.",
                 [ToolCall("open_pull_request", {"title": title, "body": body})],
             )
-        rejected = pr.status == "error" or (isinstance(pr.result, str) and "REJECTED" in pr.result)
+        rejected = pr.status == "error" or (isinstance(pr.result, dict) and "error" in pr.result)
         if rejected:
+            why = pr.result["error"] if isinstance(pr.result, dict) else str(pr.result)
+            why = "human decision" if "REJECTED" in why else why
             return AssistantTurn(
-                f"The pull request was not opened (human decision). The fix remains on branch `{branch}` with the guard test; "
+                f"The pull request was not opened ({why}). The fix remains on branch `{branch}` with the guard test; "
                 f"culprit {culprit[:7]} ({subjects.get(culprit, '')}) regressed {self.metric} from {good_v} to {bad_v} in the fast config."
             )
         if self._first(calls, "notify") is None:
@@ -444,23 +454,21 @@ class GoldenPathPolicy:
             if v is not None and abs(v - bad_v) < abs(v - good_v):
                 culprit = sha
                 break
-        if not culprit and candidates:
-            culprit = candidates[-1]
         pr = self._first(calls, "open_pull_request")
         pr_url = pr.result.get("url") if pr and isinstance(pr.result, dict) else None
         show = self._first(calls, "show_commit")
         if show is None or not self._is_churn_demo(show):
             report = {
-                "title": f"{self.metric} regression isolated to commit {culprit[:7]} (offline policy: no fix)",
+                "title": f"{self.metric} regression isolated to commit {culprit[:7] or '?'} (offline policy: no fix)",
                 "metric": self.metric,
                 "baseline_value": reg.get("baseline_value", good_v),
                 "regressed_value": reg.get("regressed_value", bad_v),
                 "recovered_value": None,
-                "culprit_commit": culprit[:7],
-                "culprit_subject": subjects.get(culprit, ""),
+                "culprit_commit": culprit[:7] or None,
+                "culprit_subject": subjects.get(culprit),
                 "root_cause": (
                     "Not determined. The offline scripted policy only knows the churn demo's pandas.factorize bug; "
-                    "it isolated the first bad commit by bisection but cannot explain or fix this repository."
+                    "it can bisect, but it cannot explain or fix this repository."
                 ),
                 "evidence": [
                     {
@@ -488,8 +496,8 @@ class GoldenPathPolicy:
             "baseline_value": reg.get("baseline_value", good_v),
             "regressed_value": reg.get("regressed_value", bad_v),
             "recovered_value": exps.get(branch),
-            "culprit_commit": culprit[:7],
-            "culprit_subject": subjects.get(culprit, ""),
+            "culprit_commit": culprit[:7] or None,
+            "culprit_subject": subjects.get(culprit),
             "root_cause": (
                 "The refactor replaced explicit category maps with pandas.factorize, which assigns integer codes by order of first "
                 "appearance in each dataframe. Training and evaluation frames were encoded differently, so the model scored "

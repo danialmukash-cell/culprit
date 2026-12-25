@@ -126,6 +126,7 @@ def test_fix_flow_edit_verify_test_pr_notify(tools: InvestigationTools, demo_rep
     edit = tools.edit_file("churn/features.py", demo_project.FIX_OLD_TEXT, demo_project.FIX_NEW_TEXT)
     assert "+CATEGORY_MAPS" in edit["diff"]
 
+    tools.run_experiment("HEAD", note="without the fix")
     fixed = tools.run_experiment(branch, note="verify")
     baseline = tools.run_experiment(demo_repo["commits"][1]["sha"])
     assert fixed["status"] == "ok" and abs(fixed["value"] - baseline["value"]) < 0.02

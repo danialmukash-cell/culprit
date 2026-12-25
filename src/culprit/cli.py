@@ -106,13 +106,17 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
             "Metric",
             f"{r['metric']}: {before} → {after} → fixed {fixed}",
         )
-        table.add_row("Culprit", f"{r['culprit_commit']} — {r['culprit_subject']}")
+        culprit = f"{r['culprit_commit']} — {r['culprit_subject']}" if r["culprit_commit"] else "not proven"
+        table.add_row("Culprit", escape(culprit))
+        for reason in r.get("not_proven", []):
+            table.add_row("Not proven", escape(reason))
         table.add_row("Root cause", r["root_cause"])
         table.add_row("Fix", r["fix_summary"])
         table.add_row("Guard test", str(r.get("guard_test")))
         table.add_row("Pull request", str(r.get("pull_request")))
         table.add_row("Confidence", r["confidence"])
-        console.print(Panel(table, title=f"Incident report — {r['title']}", border_style="green"))
+        style = "yellow" if r.get("not_proven") else "green"
+        console.print(Panel(table, title=f"Incident report — {r['title']}", border_style=style))
 
 
 def _fmt(value: Any) -> str:
@@ -141,6 +145,9 @@ def _ask_decision(pending) -> dict[str, Any]:
         body = ""
         if isinstance(reason, dict):
             body = str(reason.get("input", {}).get("body", ""))[:1500]
+            if reason.get("measured"):
+                facts = "\n".join(f"- {escape(line)}" for line in reason["measured"])
+                body = f"Measured by Culprit:\n{facts}\n\nWritten by the model:\n{body}"
         console.print(
             Panel(f"[bold]{summary}[/]\n\n{body}", title="Approval required", border_style="yellow")
         )
@@ -581,7 +588,7 @@ def runs():
     for col in ("run id", "status", "metric", "culprit", "experiments", "created"):
         table.add_column(col)
     for r in mgr.list_runs():
-        culprit = r.report.culprit_commit if r.report else "-"
+        culprit = (r.report and r.report.culprit_commit) or "-"
         table.add_row(r.run_id, r.status.value, r.metric, culprit, str(len(r.experiments)), r.created_at)
     console.print(table)
 

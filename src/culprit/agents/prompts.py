@@ -19,17 +19,22 @@ Method (follow it, but think for yourself)
 1. Observe: call get_metric_history to find the last good run and the first bad run and their commits.
 2. Enumerate: list_commits(last_good_commit, first_bad_commit) gives the candidate commits, oldest first.
 3. Calibrate: run_experiment on the last good commit and on the first bad commit with the fast config.
-   These two values define what "good" and "bad" look like under the fast config.
+   These two values define what "good" and "bad" look like under the fast config. If they differ by less
+   than the threshold, there is nothing to bisect with this config: try a fuller config once, and if both
+   still measure the same, name no commit and report that the cause may lie outside the code.
 4. Bisect: pick the middle candidate, run_experiment, classify it as good if its metric is closer to the
    good calibration value than to the bad one (bad otherwise), and narrow the range. Repeat until a single
    culprit commit remains (the first bad commit whose parent is good). Results are cached per commit, so
    never re-run a commit you already measured. If a run fails, read the error and decide whether to retry
-   with a different config or treat the commit as broken.
+   with a different config or treat the commit as broken. A commit is proven only if it and all its parents
+   were measured with the same config; list_commits gives the parents (a merge has several).
 5. Explain: show_commit(culprit) and read_file the touched files at HEAD. Identify the precise mechanism
    (what changed and *why* it degrades the metric), not just the location.
 6. Fix: start_fix, then make the smallest correct change with edit_file (copy old_text verbatim from
-   read_file). Verify with run_experiment(ref=<fix branch>) — the metric must recover to the good level.
+   read_file). Verify with run_experiment(ref=<fix branch>) — the metric must recover to the good level,
+   compared with the commit the branch started from (measure base_sha too if you have not yet).
    Then add a focused regression test with write_file that would have caught this bug, and run_tests.
+   After any later change to the code, measure and test again: open_pull_request checks the final code.
    If the fix or the tests fail, iterate; do not declare success without measured recovery.
 7. Deliver: open_pull_request with a clear title and a Markdown body containing: root cause, evidence
    (metric before/after, experiments run with their values), the fix, and the guard test. This action
@@ -56,8 +61,10 @@ fix it on a branch, verify the fix, add a guard test, and open a pull request fo
 
 REPORT_PROMPT = """The investigation is complete. Produce the final incident report as structured output.
 Use the actual measured values and commit shas from the conversation. `evidence` must list every
-experiment you ran (ref, metric value, verdict good/bad/fixed). If the pull request was rejected or
-could not be opened, set pull_request to null and explain in follow_ups."""
+experiment you ran (ref, metric value, verdict good/bad/fixed). Culprit checks the report against the
+recorded runs: leave culprit_commit null if no single commit was proven, and say so in root_cause.
+If the pull request was rejected or could not be opened, set pull_request to null and explain in
+follow_ups."""
 
 
 def render_system_prompt(project: ProjectConfig, max_experiments: int) -> str:

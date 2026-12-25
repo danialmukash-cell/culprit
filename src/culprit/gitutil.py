@@ -26,6 +26,7 @@ class CommitInfo:
     date: str
     subject: str
     files: list[str]
+    parents: list[str]
 
     def to_dict(self) -> dict:
         return {
@@ -35,6 +36,7 @@ class CommitInfo:
             "date": self.date,
             "subject": self.subject,
             "files": self.files,
+            "parents": [parent[:12] for parent in self.parents],
         }
 
 
@@ -111,7 +113,7 @@ def log_range(repo: Path | str, good_ref: str, bad_ref: str) -> list[CommitInfo]
         repo,
         "log",
         "--reverse",
-        f"--format=%H{sep}%h{sep}%an{sep}%ad{sep}%s",
+        f"--format=%H{sep}%h{sep}%P{sep}%an{sep}%ad{sep}%s",
         "--date=short",
         "--name-only",
         f"{good}..{bad}",
@@ -120,8 +122,8 @@ def log_range(repo: Path | str, good_ref: str, bad_ref: str) -> list[CommitInfo]
     current: CommitInfo | None = None
     for line in out.splitlines():
         if sep in line:
-            sha, short, author, date, subject = line.split(sep)
-            current = CommitInfo(sha=sha, short=short, author=author, date=date, subject=subject, files=[])
+            sha, short, parents, author, date, subject = line.split(sep)
+            current = CommitInfo(sha, short, author, date, subject, files=[], parents=parents.split())
             commits.append(current)
         elif line.strip() and current is not None:
             current.files.append(line.strip())
