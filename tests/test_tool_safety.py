@@ -209,7 +209,7 @@ def test_pull_request_reports_the_git_error(tiny_ctx: InvestigationContext):
     tools.write_file("fix.py", "x = 1\n")
     # The history of the base branch was replaced while the run waited: nothing in common any more.
     gitutil.run_git(tiny_ctx.repo, "checkout", "-q", "--orphan", "rewritten")
-    gitutil.run_git(tiny_ctx.repo, "commit", "-q", "-m", "start over")
+    gitutil.commit_all(tiny_ctx.repo, "start over")
     gitutil.run_git(tiny_ctx.repo, "branch", "-M", tiny_ctx.record.base_branch)
     error = tools.open_pull_request("fix", "body")["error"]
     assert "merge base" in error and "no changes" not in error

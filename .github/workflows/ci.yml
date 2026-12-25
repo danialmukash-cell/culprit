@@ -16,6 +16,7 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false  # one failure must not hide what the other platforms would report
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12"]
