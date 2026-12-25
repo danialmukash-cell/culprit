@@ -194,6 +194,20 @@ vm.runInContext(source,ctx);
   if(nothing.detect === 'active' || nothing.prove === 'fail') throw Error('Nothing was wrong, so nothing is in progress or failed: ' + JSON.stringify(nothing));
   console.log('PASS: a run without a regression in the history does not look unfinished');
 
+  // The history shows 0.9 -> 0.825; the run was about a later drop, and only the report knows that.
+  const later = fixed({baseline_value:0.75, regressed_value:0.6, recovered_value:0.75, pull_request:'u'}, fixRun(0.75), ['pull_request', {url:'u'}]);
+  if(!later.text.includes('0.75 f1 before') || !later.text.includes('0.6 broken')) throw Error('The numbers of the report count: ' + later.text);
+  console.log('PASS: the headline shows the drop that the report is about');
+
+  const proof = {recovered:{value:0.9, config:'smoke', without_fix:0.5, good:0.9}};
+  const hook = ['pull_request', {mode:'failed', error:'a git hook changed a.py', recovered:null}];
+  const halted = show('running', [...small, ['fix_started', {branch:'culprit/fix-1'}], fixRun(0.9, proof), ['tests', {passed:true}], ['decision', {decision:'approve'}], hook]);
+  if(!halted.text.includes('a git hook changed a.py')) throw Error('Why is there no pull request? ' + halted.text);
+  for(const claim of ['metric recovered', 'green']) if(halted.text.includes(claim)) throw Error(`"${claim}" after a hook changed the fix: ${halted.text}`);
+  const unopened = fixed({recovered_value:0.9}, fixRun(0.9, proof), ['decision', {decision:'approve'}], ['pull_request', {mode:'failed', error:'no network'}]);
+  if(unopened.ship !== 'fail' || !unopened.text.includes('no network')) throw Error('The pull request was approved and not opened: ' + JSON.stringify(unopened));
+  console.log('PASS: the page says why an approved pull request was not opened');
+
   const card = html.slice(html.indexOf('  function renderAsk() {'), html.indexOf('  let askReturnFocus = null;'));
   const askFor = (reason) => {
     const slot = {dataset:{}, querySelectorAll:()=>[]}, other = {scrollIntoView(){}, focus(){}};

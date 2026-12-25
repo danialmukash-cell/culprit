@@ -154,9 +154,30 @@ class InvestigationContext:
         assert wt is not None and record.fix_tree is not None
         if self.fix_branch_moved():
             raise gitutil.GitError(f"{record.fix_branch} was changed outside this run")
-        if gitutil.changed_paths(wt, "HEAD", record.fix_tree):
+        if not gitutil.changed_paths(wt, "HEAD", record.fix_tree):
+            return
+        try:
             record.fix_head = gitutil.commit_tree(wt, record.fix_tree, message)
             self.save()
+        except gitutil.GitError as exc:
+            if changed := self._adopt_hook_changes():
+                raise gitutil.GitError(
+                    f"a git hook of the repository changed {', '.join(changed)}. The fix now holds the version of "
+                    "the hook: measure it, run the tests, and try again."
+                ) from exc
+            raise
+
+    def _adopt_hook_changes(self) -> list[str]:
+        """Take over what a commit hook made of the fix, for example a formatter. It is not measured yet."""
+        record, wt = self.record, self.fix_worktree
+        assert wt is not None and record.fix_tree is not None
+        # Some hooks stage what they correct, others leave that to the user and fail.
+        for _, path in gitutil.changed_paths(wt, "HEAD", record.fix_tree):
+            if (wt / path).exists():
+                gitutil.run_git(wt, "--literal-pathspecs", "add", "-f", "--", path)
+        before, record.fix_tree = record.fix_tree, gitutil.run_git(wt, "write-tree")
+        self.save()
+        return [path for _, path in gitutil.changed_paths(wt, before, record.fix_tree)]
 
     def metrics_history_path(self) -> Path:
         p = Path(self.project.metrics_history)

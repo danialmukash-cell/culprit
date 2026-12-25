@@ -568,6 +568,7 @@
     if (awaiting) st.approve = 'wait';
     else if (decided || S.pr) st.approve = 'done';
     if (S.pr && S.pr.url) st.ship = (S.report || (record && record.status === 'completed')) ? 'done' : 'active';
+    else if (S.pr && S.report) st.ship = 'fail';
     else if (st.approve === 'done' && record && record.status !== 'completed') st.ship = 'active';
     if (record && record.status === 'failed') {
       const order = STAGES.map(s => s.key);
@@ -669,14 +670,15 @@
     const reg = S.regression, rep = S.report, fx = fixExperiment();
     const metric = (record && record.metric) || 'metric';
     const recovered = fixValue(), using = fixConfig() ? ` · ${esc(fixConfig())}` : '';
-    const seen = reg || rep || {};   // without a metric history the report holds what was measured
+    // The report knows best: there may be no history, or it shows another drop than the run was about.
+    const seen = rep && rep.not_proven ? rep : reg || rep || {};
     const known = (v) => (v != null ? fmt(v) : '—');
 
     $('metricFlow').innerHTML = [
       `<div class="mv was"><span class="n">${known(seen.baseline_value)}</span>
          <span class="c">${esc(metric)} before</span></div>`,
       `<span class="flow-arrow">${ico('arrow')}</span>`,
-      `<div class="mv broke"><span class="n">${reg ? fmt(reg.regressed_value) : known(seen.regressed_value)}</span>
+      `<div class="mv broke"><span class="n">${reg ? fmt(seen.regressed_value) : known(seen.regressed_value)}</span>
          <span class="c">${ico('alert')} broken</span></div>`,
       recovered != null
         ? `<span class="flow-arrow">${ico('arrow')}</span>${!fx || fixState() === 'fixed'
@@ -698,6 +700,7 @@
     if (S.fixBranch) rows.push(`<div class="amrow">${ico('branch')}<div>Fix on <b><code>${esc(S.fixBranch)}</code></b>${
       fixState() === 'fixed' ? ` — metric recovered${r ? ` <span style="color:var(--muted)">(${esc(r.config)}: ${
         r.without_fix != null ? fmt(r.without_fix) : 'failed'} without the fix${r.good != null ? `, ${fmt(r.good)} at the good commit` : ''})</span>` : ''}` : ''}${S.testsPassed === true ? `, test suite green` : S.testsPassed === false ? `, <span style="color:var(--bad)">tests failing</span>` : ''}</div></div>`);
+    if (S.pr && !S.pr.url) rows.push(`<div class="amrow">${ico('alert')}<div>The pull request was not opened: ${esc(S.pr.error)}</div></div>`);
     rows.push(`<div class="amrow">${ico('flask')}<div><b>${spent}</b> experiment${spent === 1 ? '' : 's'} actually re-run${
       config.max_experiments ? ` <span style="color:var(--muted)">of ${config.max_experiments} allowed</span>` : ''}${
       record ? ` <span style="color:var(--muted)">· ${Math.max(S.toolCalls, record.tool_calls || 0)} tool calls · ${Math.max(S.modelCalls, record.model_calls || 0)} model calls</span>` : ''}</div></div>`);
@@ -1096,7 +1099,8 @@
       case 'edit': case 'write': S.testsPassed = null; S.recovered = d.recovered || null; break;   // other code now
       case 'interrupt': S.interrupts = d.interrupts; if (record) record.status = 'awaiting_human'; break;
       case 'decision': case 'auto_approved': S.interrupts = []; S.decided = true; break;
-      case 'pull_request': S.pr = d; break;
+      case 'pull_request': S.pr = d;
+        if (d.recovered === null) { S.recovered = null; S.testsPassed = null; } break;   // a commit hook changed the fix
       case 'report': S.report = d.report; break;
       case 'status': if (record) record.status = d.status; break;
     }

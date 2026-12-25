@@ -9,7 +9,7 @@ model's word:
   code, and pass the tests;
 * a commit is named only if it and all its parents were measured with the same config, the metric got worse by
   at least the threshold and was not good again later, it lies between the last good and the first bad run of
-  the history, and it is the only such commit.
+  the history, it is the only such commit, and it explains at least half of the whole drop.
 
 The threshold is the project's own ``regression_threshold``. One run per commit is not statistics: a metric
 that is noisier than the threshold can still mislead.
@@ -19,12 +19,13 @@ from __future__ import annotations
 
 import math
 import re
-from pathlib import PurePosixPath
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
 
 from culprit import gitutil
 from culprit.adapters.metric_store import is_worse
 from culprit.context import InvestigationContext
-from culprit.models import EvidenceItem, ExperimentResult, IncidentReport, Recovery
+from culprit.models import EvidenceItem, ExperimentResult, IncidentReport, RecordedRegression, Recovery
 
 NO_COMMIT = "No commit is proven by the measurements."
 WIP = "+wip"  # marks an experiment on the fix branch, whose changes are not committed yet
@@ -42,8 +43,16 @@ def _value(ctx: InvestigationContext, experiment: ExperimentResult) -> float | N
     return math.nan if experiment.diverged else None
 
 
+@lru_cache(maxsize=4096)
+def _git(repo: Path, *args: str) -> str:
+    """Only for questions about full shas: the answer never changes, and the rules below ask them often."""
+    return gitutil.run_git(repo, *args)
+
+
 def _sha(ctx: InvestigationContext, ref: str) -> str | None:
     try:
+        if re.fullmatch(r"[0-9a-f]{40}", ref):
+            return _git(ctx.repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
         return gitutil.resolve_sha(ctx.repo, ref)
     except gitutil.GitError:
         return None
@@ -69,6 +78,11 @@ def _worse(ctx: InvestigationContext, before: float, after: float) -> bool:
     )
 
 
+def _is_back(ctx: InvestigationContext, value: float, good: float, bad: float) -> bool:
+    """Is a value like the good one rather than like the bad one?"""
+    return not _worse(ctx, good, value) if math.isnan(bad) else abs(value - good) < abs(value - bad)
+
+
 def _shown(value: float) -> str:
     return "NaN" if math.isnan(value) else str(value)
 
@@ -81,7 +95,7 @@ def _threshold(ctx: InvestigationContext) -> str:
 
 
 def _parents(ctx: InvestigationContext, sha: str) -> list[str]:
-    return gitutil.run_git(ctx.repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
+    return _git(ctx.repo, "rev-list", "--parents", "-n", "1", sha).split()[1:]
 
 
 def _drop(ctx: InvestigationContext, sha: str, config: str) -> tuple[float, float] | None:
@@ -102,45 +116,96 @@ def _first_drop(ctx: InvestigationContext, sha: str) -> tuple[float, float] | No
     return next((drop for config in _configs(ctx) if (drop := _drop(ctx, sha, config))), None)
 
 
-def _in_window(ctx: InvestigationContext, sha: str) -> bool:
+def _range(ctx: InvestigationContext, before: str, last: str) -> list[str]:
+    """The commits that lead from one commit to another, without the first."""
+    return _git(ctx.repo, "rev-list", "--ancestry-path", f"{before}..{last}").split()
+
+
+def _dropped(ctx: InvestigationContext) -> list[str]:
+    measured = dict.fromkeys(e.sha for e in ctx.record.experiments if not e.sha.endswith(WIP))
+    return [sha for sha in measured if _first_drop(ctx, sha)]
+
+
+def _in_window(ctx: InvestigationContext, window: RecordedRegression | None, sha: str) -> bool:
     """Can the commit have caused the regression that the history shows?"""
-    window = ctx.record.regression
-    if window is None:
+    good, bad = (
+        (_sha(ctx, window.last_good_commit), _sha(ctx, window.first_bad_commit)) if window else (None, None)
+    )
+    if good is None or bad is None:  # no history, or not in this clone
         return True
-    good, bad = _sha(ctx, window.last_good_commit), _sha(ctx, window.first_bad_commit)
-    if good is None or bad is None:  # not in this clone
-        return True
-    return sha in gitutil.run_git(ctx.repo, "rev-list", f"{good}..{bad}").split()
+    return sha in _git(ctx.repo, "rev-list", f"{good}..{bad}").split()
 
 
-def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
-    """A later commit of the window that measures as well as the code before the drop: something else broke it since."""
+def _window(ctx: InvestigationContext) -> RecordedRegression | None:
+    """The regression of the history, unless the run is about a later one.
+
+    The nightly runs may have ended before the commits that the user asks about. That counts only if a later
+    commit was measured to make the metric worse, and none of those that the history points to.
+    """
     window = ctx.record.regression
     bad = _sha(ctx, window.first_bad_commit) if window else None
     if bad is None:
-        return None
-    later = gitutil.run_git(ctx.repo, "rev-list", "--ancestry-path", f"{sha}..{bad}").split()
+        return window
+    dropped = _dropped(ctx)
+    if any(_in_window(ctx, window, sha) for sha in dropped):
+        return window
+    return None if any(_range(ctx, bad, sha) for sha in dropped) else window
+
+
+def _later(ctx: InvestigationContext, sha: str) -> list[str]:
+    """The commits between this one and the code that is known to be bad, which comes first."""
+    window = _window(ctx)
+    bad = (_sha(ctx, window.first_bad_commit) if window else None) or _sha(ctx, "HEAD")
+    return _range(ctx, sha, bad) if bad else []
+
+
+def _good_again(ctx: InvestigationContext, sha: str) -> str | None:
+    """A later commit that measures as well as the code before the drop: something else broke it since."""
     for config in _configs(ctx):
         if drop := _drop(ctx, sha, config):
-            for commit in later:
+            before, after = drop
+            for commit in _later(ctx, sha):
                 value = _measured(ctx, commit, config)
-                if value is not None and not _worse(ctx, drop[0], value):
+                if value is None or _worse(ctx, before, value):
+                    continue
+                if _is_back(ctx, value, before, after):
                     return commit
+    return None
+
+
+def _small_part(ctx: InvestigationContext, sha: str) -> str | None:
+    """Most of the drop lies before or after this commit, so naming it would hide the real cause."""
+    window, later = _window(ctx), _later(ctx, sha)
+    for config in _configs(ctx):
+        if drop := _drop(ctx, sha, config):
+            before, after = drop
+            good = _measured(ctx, window.last_good_commit, config) if window else None
+            bad = _measured(ctx, later[0], config) if later else None
+            good = before if good is None or math.isnan(good) else good
+            bad = after if bad is None else bad
+            if math.isnan(after) or not (math.isnan(bad) or 2 * abs(before - after) < abs(good - bad)):
+                return None
+            return (
+                f"it explains only {_shown(before)} → {_shown(after)} of the drop from {_shown(good)} to "
+                f"{_shown(bad)} (config `{config}`)"
+            )
     return None
 
 
 def proven_commits(ctx: InvestigationContext) -> list[str]:
     """Commits whose own measurement is worse than that of every parent, and that nothing has repaired since."""
-    measured = dict.fromkeys(e.sha for e in ctx.record.experiments if not e.sha.endswith(WIP))
-    return [
-        sha
-        for sha in measured
-        if _first_drop(ctx, sha) and _in_window(ctx, sha) and not _good_again(ctx, sha)
-    ]
+    window = _window(ctx)
+    proven = [sha for sha in _dropped(ctx) if _in_window(ctx, window, sha) and not _good_again(ctx, sha)]
+    # Several are listed, and none of them is named. A single one is named, so it has to be the main cause.
+    return [] if len(proven) == 1 and _small_part(ctx, proven[0]) else proven
 
 
 def _subject(ctx: InvestigationContext, sha: str) -> str:
-    return gitutil.run_git(ctx.repo, "show", "-s", "--format=%s", sha)
+    return _git(ctx.repo, "show", "-s", "--format=%s", sha)
+
+
+def _ends(window: RecordedRegression) -> str:
+    return f"`{window.last_good_commit[:7]}` and `{window.first_bad_commit[:7]}`"
 
 
 def commit_problem(ctx: InvestigationContext, ref: str) -> str | None:
@@ -148,11 +213,13 @@ def commit_problem(ctx: InvestigationContext, ref: str) -> str | None:
     sha = _sha(ctx, ref)
     if sha is None:
         return "it is not a commit of this repository"
-    if not _in_window(ctx, sha):
-        return "it is not among the commits between the last good and the first bad run"
+    window = _window(ctx)
+    if not _in_window(ctx, window, sha):
+        return f"it is not among the commits between the last good and the first bad run ({_ends(window)})"
     if _first_drop(ctx, sha):
-        good = _good_again(ctx, sha)
-        return f"`{ctx.project.metric}` was good again at `{good[:7]}`, a later commit" if good else None
+        if good := _good_again(ctx, sha):
+            return f"`{ctx.project.metric}` was good again at `{good[:7]}`, a later commit"
+        return _small_part(ctx, sha)
     parents = _parents(ctx, sha)
     if not parents:
         return "it has no parent to compare it with"
@@ -170,7 +237,7 @@ def commit_problem(ctx: InvestigationContext, ref: str) -> str | None:
 
 def _same_at_both_ends(ctx: InvestigationContext) -> str | None:
     """The regression of the history does not show when its two commits are measured today."""
-    window, same = ctx.record.regression, None
+    window, same = _window(ctx), None
     for config in _configs(ctx) if window else []:
         good, bad = (
             _measured(ctx, ref, config) for ref in (window.last_good_commit, window.first_bad_commit)
@@ -191,20 +258,28 @@ def _same_at_both_ends(ctx: InvestigationContext) -> str | None:
 
 def _good_and_bad(ctx: InvestigationContext, config: str) -> tuple[float | None, float | None]:
     """What this config measures before and after the regression."""
-    window = ctx.record.regression
+    window = _window(ctx)
     good = _measured(ctx, window.last_good_commit, config) if window else None
     bad = _measured(ctx, window.first_bad_commit, config) if window else None
     if good is None or bad is None:
-        drops = (_drop(ctx, sha, config) for sha in proven_commits(ctx))
+        drops = (_drop(ctx, sha, config) for sha in _dropped(ctx) if _in_window(ctx, window, sha))
         before, after = next((drop for drop in drops if drop), (None, None))
         good, bad = before if good is None else good, after if bad is None else bad
     return good, bad
 
 
-def _changed_since(ctx: InvestigationContext, tree: str) -> list[str]:
-    """Files of the fix that differ from what an experiment ran on, except tests that were added since."""
+def _changed_since(ctx: InvestigationContext, tree: str | None) -> list[str] | None:
+    """Files of the fix that differ from what an experiment ran on, except tests that were added since.
+
+    None if that is not known: an older version did not record it, or `git gc` has deleted it since.
+    """
     assert ctx.record.fix_tree is not None
-    changes = gitutil.changed_paths(ctx.repo, tree, ctx.record.fix_tree)
+    if tree is None:
+        return None
+    try:
+        changes = gitutil.changed_paths(ctx.repo, tree, ctx.record.fix_tree)
+    except gitutil.GitError:
+        return None
     return [path for status, path in changes if not (status == "A" and TEST_FILE.search(path))]
 
 
@@ -216,7 +291,7 @@ def _final_runs(ctx: InvestigationContext) -> list[ExperimentResult]:
     """
     runs: dict[str, list[ExperimentResult]] = {}
     for e in ctx.record.experiments:
-        if e.tree and not _changed_since(ctx, e.tree):
+        if e.tree and _changed_since(ctx, e.tree) == []:
             runs.setdefault(e.config, []).append(e)
     sign = 1 if ctx.project.higher_is_better else -1
 
@@ -240,13 +315,19 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
         return None, ("The fix was never measured.", again + compare)
     runs = _final_runs(ctx)
     if not runs:
-        if ran[-1].tree is None:
+        changed = _changed_since(ctx, ran[-1].tree)
+        if changed is None:
             return None, ("It is not known which code the fix was measured with.", again)
-        changed = ", ".join(_changed_since(ctx, ran[-1].tree))
-        return None, (f"The fix changed after it was measured ({changed}).", again)
+        return None, (f"The fix changed after it was measured ({', '.join(changed)}).", again)
 
-    window = record.regression
+    window = _window(ctx)
     good_ref = window.last_good_commit[:12] if window else "<a commit where the metric was fine>"
+    other_drop = (
+        f" The metric history shows its drop between {_ends(window)}. If this run is about a later one, measure "
+        "the commit that caused it and its parent."
+        if window
+        else ""
+    )
     accepted, missing = None, None
     for run in runs:
         config = run.config
@@ -290,14 +371,12 @@ def _judge(ctx: InvestigationContext) -> tuple[ExperimentResult | None, tuple[st
         if good is None and (window or math.isnan(base)):
             missing = (
                 f"{measures}, but it is not known what a good value is with that config.",
-                f"Call {good_run}.",
+                f"Call {good_run}.{other_drop}",
             )
             continue
-        if good is not None and (
-            _worse(ctx, good, fixed) if math.isnan(base) else abs(fixed - good) >= abs(fixed - base)
-        ):
+        if good is not None and not _is_back(ctx, fixed, good, base):
             why = f"The metric did not recover: {measures} and {_shown(good)} at the good commit."
-            return None, (why, "")
+            return None, (why, other_drop.strip())
         accepted = run
     return (accepted, None) if accepted else (None, missing)
 
@@ -422,7 +501,9 @@ def team_facts(ctx: InvestigationContext) -> list[str]:
     lines, opened = measured_lines(ctx), opened_pull_request(ctx)
     if _changed_files(ctx):
         lines += [f"The fix is not verified: {reason}" for reason, _ in fix_problems(ctx)]
-    return [*lines, f"Pull request: {opened['url'] if opened else 'not opened'}"]
+    failed = (ctx.record.pull_request or {}).get("error")
+    pull_request = opened["url"] if opened else f"not opened ({failed})" if failed else "not opened"
+    return [*lines, f"Pull request: {pull_request}"]
 
 
 def _evidence(ctx: InvestigationContext) -> list[EvidenceItem]:
@@ -435,9 +516,7 @@ def _evidence(ctx: InvestigationContext) -> list[EvidenceItem]:
         good, bad = _good_and_bad(ctx, e.config)
         if good is None or bad is None or not _worse(ctx, good, bad):
             verdict = "unclear"
-        elif math.isnan(value) or (
-            _worse(ctx, good, value) if math.isnan(bad) else abs(value - bad) < abs(value - good)
-        ):
+        elif math.isnan(value) or not _is_back(ctx, value, good, bad):
             verdict = "bad"
         else:
             verdict = "fixed" if on_fix else "good"
@@ -464,12 +543,17 @@ def _name_commit(ctx: InvestigationContext, suggested: str | None) -> tuple[str 
 
 def settle_report(ctx: InvestigationContext, draft: IncidentReport) -> IncidentReport:
     """Replace every claim of the model that the run recorded, and mark what the measurements do not show."""
-    window, metric = ctx.record.regression, ctx.project.metric
+    window, metric, history = _window(ctx), ctx.project.metric, ctx.record.regression
 
     sha, doubt = _name_commit(ctx, draft.culprit_commit)
     not_proven = [doubt] if doubt else []
     if sha is None and (same := _same_at_both_ends(ctx)):
         not_proven.append(same)
+    if history and window is None:
+        not_proven.append(
+            f"The metric history shows an earlier drop, {history.baseline_value} → {history.regressed_value} "
+            f"between {_ends(history)}. This run is about a later one."
+        )
     subject = _subject(ctx, sha) if sha else None
     before, after = (_first_drop(ctx, sha) if sha else None) or (None, None)
 

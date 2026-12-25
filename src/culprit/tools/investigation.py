@@ -598,7 +598,11 @@ class InvestigationTools:
         try:
             self.ctx.commit_fix(title)
         except gitutil.GitError as exc:
-            return {"error": f"could not commit fix: {exc}"}
+            result = {"mode": "failed", "error": f"could not commit fix: {exc}", "branch": record.fix_branch}
+            record.pull_request = result
+            self.ctx.save()
+            self.ctx.emit("pull_request", {**result, "title": title, "body": body, **self._recovered()})
+            return result
         try:
             # Again, because the branch can have been renamed while the run waited for a human.
             base = gitutil.resolve_base_branch(

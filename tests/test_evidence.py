@@ -559,19 +559,102 @@ def test_commits_that_somebody_else_made_on_the_fix_branch(tools: InvestigationT
     assert on_branch(tools, "rev-parse", branch) == theirs
 
 
+def add_hook(repo: Path, name: str, script: str) -> Path:
+    hook = repo / ".git" / "hooks" / name
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{script}\n", newline="\n")
+    hook.chmod(0o755)
+    return hook
+
+
 def test_a_commit_hook_that_changes_the_fix_stops_the_pull_request(tools: InvestigationTools):
     tools.run_experiment("HEAD")
     branch = start_fix(tools)
     tools.run_experiment(branch)
-    hook = tools.ctx.repo / ".git" / "hooks" / "pre-commit"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text("#!/bin/sh\necho '{\"f1\": 0.1}' > metrics.json\ngit add metrics.json\n", newline="\n")
-    hook.chmod(0o755)
-    reason = refused(tools)
+    add_hook(tools.ctx.repo, "pre-commit", "echo '{\"f1\": 0.1}' > metrics.json\ngit add metrics.json")
+    before = on_branch(tools, "rev-parse", branch)
+    reason = tools.open_pull_request("fix", "body")["error"]
     assert "hook" in reason and "metrics.json" in reason
-    hook.unlink()
+    tools.run_experiment(branch)  # of what the hook made of it
+    assert "0.1" in tools.open_pull_request("fix", "body")["error"]
+    assert on_branch(tools, "rev-parse", branch) == before
+
+
+# A formatter that stages what it corrects (lint-staged), and one that fails instead (pre-commit).
+@pytest.mark.parametrize("then", ["git add model.py", "git diff --quiet || exit 1"])
+def test_a_fix_that_a_commit_hook_formats_can_be_measured_again_and_delivered(
+    tools: InvestigationTools, then
+):
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools)
+    tools.write_file("model.py", "x = 1   \n")
+    tools.run_experiment(branch)
+    add_hook(tools.ctx.repo, "pre-commit", f"sed -i 's/ *$//' model.py\n{then}")
+    reason = tools.open_pull_request("fix", "body")["error"]
+    assert "model.py" in reason and "measure" in reason
+    assert "model.py" in " ".join(settle(tools, None).not_proven)
+    tools.run_experiment(branch)
     assert tools.open_pull_request("fix", "body")["mode"] == "local"
-    assert "0.9" in on_branch(tools, "show", f"{branch}:metrics.json")
+    assert on_branch(tools, "show", f"{branch}:model.py") == "x = 1"
+
+
+def test_everybody_reads_why_an_approved_pull_request_was_not_opened(tools: InvestigationTools):
+    tools.run_experiment("HEAD")
+    tools.run_experiment(start_fix(tools))
+    add_hook(tools.ctx.repo, "pre-commit", "echo 'no ticket number' >&2\nexit 1")
+    assert "no ticket number" in tools.open_pull_request("fix", "body")["error"]
+    tools.notify("#ml", "done")
+    assert "no ticket number" in tools.ctx.record.notifications[-1]["message"]
+    assert "no ticket number" in events(tools, "pull_request")[-1]["error"]
+    tools.ctx.record.report = settle(tools, None)
+    assert "no ticket number" in render_report_markdown(tools.ctx.record)
+
+
+def test_a_proposed_fix_that_a_commit_hook_formats_is_kept_too(tools: InvestigationTools):
+    branch = start_fix(tools)
+    tools.write_file("model.py", "x = 1   \n")
+    add_hook(tools.ctx.repo, "pre-commit", "sed -i 's/ *$//' model.py\ngit diff --quiet || exit 1")
+    tools.ctx.record.status = RunStatus.COMPLETED
+    RunManager._cleanup_worktrees(tools.ctx)
+    assert in_pull_request(tools) == ["metrics.json", "model.py"]
+    assert on_branch(tools, "show", f"{branch}:model.py") == "x = 1"
+
+
+def test_the_fix_is_checked_out_like_every_commit(tools: InvestigationTools, tmp_path):
+    """Data that a hook puts in place (dvc) must be that of the fix, not that of the code it started from."""
+    repo = tools.ctx.repo
+    for version, value in {"v1": 0.9, "v2": 0.5, "v3": 0.1}.items():
+        (tmp_path / version).write_text(json.dumps({"f1": value}), encoding="utf-8")
+    (repo / ".gitignore").write_text("data.json\n", encoding="utf-8")
+    exp = (repo / "exp.py").read_text(encoding="utf-8").replace("metrics.json", "data.json")
+    commit_code(repo, exp_py=exp, data_version="v2")
+    add_hook(repo, "post-checkout", f'cp "{tmp_path.as_posix()}/$(cat data_version)" data.json')
+    assert tools.run_experiment("HEAD")["value"] == 0.5
+    branch = start_fix(tools, None)
+    tools.write_file("data_version", "v3")
+    assert tools.run_experiment(branch)["value"] == 0.1
+    tools.write_file("data_version", "v1")
+    assert tools.run_experiment(branch)["value"] == 0.9
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+
+
+def test_a_checkout_hook_that_fails_does_not_stop_the_experiments(tools: InvestigationTools):
+    """git-lfs installs one that fails where git-lfs is missing. The files are there all the same."""
+    add_hook(tools.ctx.repo, "post-checkout", "exit 2")
+    assert tools.run_experiment("HEAD")["value"] == 0.5
+    assert tools.run_experiment(start_fix(tools))["value"] == 0.9
+
+
+def test_a_measurement_that_git_has_forgotten_must_be_repeated(tools: InvestigationTools):
+    """Nothing refers to the tree that was measured before a test was added, so git gc may delete it."""
+    tools.run_experiment("HEAD")
+    branch = start_fix(tools, 0.88)
+    tools.run_experiment(branch)
+    tools.write_file("tests/test_guard.py", "def test_guard():\n    assert True\n")
+    gitutil.run_git(tools.ctx.repo, "gc", "-q", "--prune=now")
+    assert "not known which code" in refused(tools)
+    tools.run_experiment(branch)
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
 
 
 def test_tests_run_without_the_files_of_experiments_and_say_so(tools: InvestigationTools):
@@ -846,6 +929,84 @@ def test_a_drop_that_was_repaired_later_is_not_the_cause(tools: InvestigationToo
         assert repaired[:7] in report.not_proven[0]
     tools.run_experiment(shas["real"])
     assert settle(tools, shas.get(suggested)).culprit_commit == shas["real"][:7]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_a_drop_that_was_repaired_is_not_the_cause_without_a_history_either(tools: InvestigationTools, named):
+    broken = commit_value(tools.ctx.repo, 0.3, "breaks it")
+    repaired = commit_value(tools.ctx.repo, 0.5, "repairs it")
+    commit_value(tools.ctx.repo, 0.2, "the real one")
+    for ref in (f"{broken}~1", broken, repaired):
+        tools.run_experiment(ref)
+    report = settle(tools, broken if named else None)
+    assert report.culprit_commit is None
+    if named:
+        assert repaired[:7] in report.not_proven[0]
+
+
+def test_a_value_that_is_still_bad_is_no_repair(tools: InvestigationTools):
+    good = commit_value(tools.ctx.repo, 0.9, "good")
+    broken = commit_value(tools.ctx.repo, 0.865, "breaks it")
+    noise = commit_value(tools.ctx.repo, 0.872, "0.028 below good, and 0.007 above the broken one")
+    bad = commit_value(tools.ctx.repo, 0.86, "innocent")
+    record_history(tools.ctx.repo, **{good: 0.9, bad: 0.86})
+    tools.get_metric_history()
+    for ref in (good, broken, noise, bad):
+        tools.run_experiment(ref)
+    report = settle(tools, broken)
+    assert (report.culprit_commit, report.not_proven) == (broken[:7], [])
+
+
+@pytest.mark.parametrize("small", ["first", "last"])
+@pytest.mark.parametrize("history", [True, False])
+def test_a_small_step_of_a_long_way_down_is_not_singled_out(tools: InvestigationTools, small, history):
+    """The run measured 0.9 -> 0.5 and found a commit that explains a tenth of it. Another one did the rest."""
+    good = commit_value(tools.ctx.repo, 0.9, "good")
+    first = commit_value(tools.ctx.repo, 0.86 if small == "first" else 0.54, "one")
+    commit_value(tools.ctx.repo, 0.86 if small == "first" else 0.54, "innocent")
+    last = commit_value(tools.ctx.repo, 0.5, "two")
+    small_one, large_one = (first, last) if small == "first" else (last, first)
+    if history:
+        record_history(tools.ctx.repo, **{good: 0.9, last: 0.5})
+        tools.get_metric_history()
+    elif small == "last":
+        pytest.skip("without a history nobody knows that 0.9 was the good value")
+    for ref in (good, last, small_one, f"{small_one}~1"):
+        tools.run_experiment(ref)
+    report = settle(tools, small_one)
+    assert report.culprit_commit is None and "0.5" in report.not_proven[0], report.not_proven
+    assert settle(tools, None).culprit_commit is None
+    tools.notify("#ml", "done")
+    assert "No commit is proven" in tools.ctx.record.notifications[-1]["message"]
+    tools.run_experiment(large_one)
+    tools.run_experiment(f"{large_one}~1")
+    report = settle(tools, small_one)
+    assert first[:7] in report.not_proven[0] and last[:7] in report.not_proven[0]
+
+
+def test_an_older_drop_of_the_history_does_not_hide_the_one_that_was_found(tools: InvestigationTools):
+    """The nightly runs ended before the commit that the user asks about."""
+    repo = tools.ctx.repo
+    good, accepted = commit_value(repo, 0.95), commit_value(repo, 0.75, "harder eval set, accepted")
+    record_history(repo, **{good: 0.95, accepted: 0.75})
+    before = commit_value(repo, 0.75, "innocent")
+    broken = commit_value(repo, 0.6, "break it")
+    commit_value(repo, 0.6, "docs")
+    tools.get_metric_history()
+    for ref in (before, "HEAD"):
+        tools.run_experiment(ref)
+    branch = start_fix(tools, 0.75)
+    tools.run_experiment(branch)
+    reason = refused(tools)  # nothing shows yet that this is about another drop
+    assert good[:7] in reason and accepted[:7] in reason and "later" in reason
+    tools.run_experiment(broken)
+    assert tools.open_pull_request("fix", "body")["mode"] == "local"
+    report = settle(tools, broken)
+    assert (report.culprit_commit, report.confidence) == (broken[:7], "high")
+    assert (report.baseline_value, report.regressed_value, report.recovered_value) == (0.75, 0.6, 0.75)
+    assert "0.95" in report.not_proven[0] and accepted[:7] in report.not_proven[0]
+    tools.ctx.record.report = report
+    assert "(metric history)" not in render_report_markdown(tools.ctx.record)
 
 
 @pytest.mark.parametrize("suggested", [None, "HEAD~1", "deadbeef"])

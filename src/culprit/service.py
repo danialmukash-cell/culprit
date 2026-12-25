@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -323,7 +322,7 @@ class RunManager:
                         shutil.rmtree(partial, ignore_errors=True)
                 elif self.active_run_on(dest) is None:
                     self._update_clone(dest, url)
-        except (gitutil.GitError, subprocess.TimeoutExpired) as exc:
+        except gitutil.GitError as exc:
             # A timeout quotes the command, password included.
             raise gitutil.GitError(gitutil.redact(str(exc))) from None
         return dest
@@ -606,10 +605,12 @@ class RunManager:
             return
         fix = ctx.fix_worktree
         if fix and fix.exists() and opened_pull_request(ctx) is None:
-            try:
-                ctx.commit_fix("culprit: proposed fix (no pull request)")
-            except (gitutil.GitError, OSError, subprocess.TimeoutExpired) as exc:
-                log.warning("run %s: the proposed fix is not committed: %s", ctx.record.run_id, exc)
+            for _ in range(2):  # a commit hook that corrects the files lets them pass the second time
+                try:
+                    ctx.commit_fix("culprit: proposed fix (no pull request)")
+                    break
+                except (gitutil.GitError, OSError) as exc:
+                    log.warning("run %s: the proposed fix is not committed: %s", ctx.record.run_id, exc)
         if ctx.worktrees_dir.exists():
             for wt in ctx.worktrees_dir.iterdir():
                 gitutil.remove_worktree(ctx.repo, wt)
@@ -651,8 +652,14 @@ def render_report_markdown(record: RunRecord) -> str:
     )
     gaps = "".join(f"- {reason}\n" for reason in report.not_proven)
     gaps = f"## Not proven\n\n{gaps}\n" if gaps else ""
-    pr = report.pull_request or "not opened"
-    source = " (metric history)" if record.regression else ""  # often measured with another config
+    failed = (record.pull_request or {}).get("error")
+    pr = report.pull_request or ("not opened" + (f": {failed}" if failed else "")).replace("\n", " ")
+    window = record.regression
+    from_history = window and (window.baseline_value, window.regressed_value) == (
+        report.baseline_value,
+        report.regressed_value,
+    )
+    source = " (metric history)" if from_history else ""  # often measured with another config
     compared = f" {report.recovery}" if report.recovery else ""
     follow = "\n".join(f"- {f}" for f in report.follow_ups) or "- none"
     return f"""# {report.title}

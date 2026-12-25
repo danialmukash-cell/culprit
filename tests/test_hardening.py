@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -238,6 +240,39 @@ def test_dirty_working_tree_is_reported_and_left_alone(demo_repo, offline_settin
     finally:
         readme.write_text(original, encoding="utf-8")
         gitutil.prune_worktrees(repo)
+
+
+def test_deleting_a_checkout_leaves_linked_folders_alone(tiny_repo: Path, tmp_path: Path):
+    """An experiment may link the shared dataset into its checkout; `git worktree remove` empties it on Windows."""
+    shared = tmp_path / "shared"
+    (shared / "sub").mkdir(parents=True)
+    (shared / "sub" / "train.csv").write_text("1,2\n", encoding="utf-8")
+    with gitutil.fresh_checkout(tiny_repo, tmp_path / "wt", "HEAD") as checkout:
+        if os.name == "nt":
+            subprocess.run(f'mklink /J "{checkout / "data"}" "{shared}"', shell=True, check=True)
+        else:
+            (checkout / "data").symlink_to(shared, target_is_directory=True)
+        assert (checkout / "data" / "sub" / "train.csv").exists()
+        read_only = checkout / "weights.bin"
+        read_only.write_text("x", encoding="utf-8")
+        read_only.chmod(0o444)
+    assert (shared / "sub" / "train.csv").exists()
+    assert not checkout.exists()
+    assert checkout.name not in gitutil.run_git(tiny_repo, "worktree", "list")
+
+
+def test_a_locked_checkout_of_an_interrupted_run_can_be_removed(tiny_repo: Path, tmp_path: Path):
+    """git locks a worktree while it creates it, and prune skips locked ones."""
+    dest = tmp_path / "wt" / "half"
+    gitutil.run_git(tiny_repo, "worktree", "add", "--lock", "--detach", str(dest), "HEAD")
+    gitutil.remove_worktree(tiny_repo, dest)
+    assert not dest.exists() and "half" not in gitutil.run_git(tiny_repo, "worktree", "list")
+
+
+def test_a_slow_git_command_is_a_git_error(tiny_repo: Path):
+    """Not a TimeoutExpired, which means that the experiment took too long."""
+    with pytest.raises(gitutil.GitError, match="timed out"):
+        gitutil.run_git(tiny_repo, "-c", "alias.slow=!sleep 3", "slow", timeout=1)
 
 
 def test_demo_force_refuses_to_delete_non_demo_directories(tmp_path: Path):
