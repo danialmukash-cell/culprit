@@ -1,10 +1,12 @@
 # Example: run Culprit automatically when the nightly evaluation regresses.
 #
-# Add this workflow to an ML repository that has a .culprit.yaml. Every night it evaluates HEAD, appends
-# the result to the metric store (kept in the Actions cache between runs), and calls `culprit watch --once`.
+# Copy this file to .github/workflows/ of an ML repository that has a .culprit.yaml. Every night it evaluates
+# HEAD, appends the result to the metric store (kept in the Actions cache between runs), and calls
+# `culprit watch --once`.
 # When a regression above the threshold appears, Culprit investigates, fixes, verifies, adds a guard test
 # and — because no human can click "approve" inside a CI job — opens the pull request directly with
-# --auto-approve: the pull request review itself becomes the human approval step.
+# --auto-approve: the pull request review itself becomes the human approval step. The job fails when the
+# investigation does not complete.
 #
 # Status: EXAMPLE, not executed by the authors (this repository is not itself an ML project). Requires
 # AWS credentials for Bedrock (OIDC role recommended) and a GITHUB_TOKEN with pull-request permissions.
@@ -22,13 +24,11 @@ permissions:
 
 jobs:
   nightly:
-    # Opt in only in a configured ML repository; this source repository is not the target.
-    if: ${{ vars.CULPRIT_NIGHTLY_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     env:
       AWS_REGION: us-west-2
       CULPRIT_MODEL_PROVIDER: bedrock
-      CULPRIT_RUNS_DIR: ${{ github.workspace }}/.culprit-runs
+      CULPRIT_RUNS_DIR: ${{ github.workspace }}/culprit-runs   # not hidden: upload-artifact skips dot-folders
       GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPO: ${{ github.repository }}
     steps:
@@ -47,13 +47,18 @@ jobs:
           pip install -r requirements.txt
           pip install "culprit @ git+https://github.com/danialmukash-cell/culprit.git"
       - name: Restore the metric store
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: nightly/metrics_history.json   # must match metrics_history in .culprit.yaml
           key: culprit-metrics-${{ github.run_id }}
           restore-keys: culprit-metrics-
       - name: Nightly evaluation
         run: culprit record-nightly .
+      - name: Save the metric store            # before the investigation, whose failure fails the job
+        uses: actions/cache/save@v4
+        with:
+          path: nightly/metrics_history.json
+          key: culprit-metrics-${{ github.run_id }}
       - name: Investigate if the metric regressed
         id: watch
         run: |
@@ -65,11 +70,14 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: culprit-runs
-          path: .culprit-runs
-          if-no-files-found: ignore
+          path: culprit-runs
+          if-no-files-found: warn
       - name: Summary
         if: always()
         run: |
           echo "## Culprit nightly" >> "$GITHUB_STEP_SUMMARY"
-          echo "watch exit status: ${{ steps.watch.outputs.status }} (0 = nothing to do / completed, 1 = failed)" >> "$GITHUB_STEP_SUMMARY"
-          for f in .culprit-runs/*/report.md; do [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY"; done
+          echo "watch exit status: ${{ steps.watch.outputs.status }} (0 = nothing to do or completed)" >> "$GITHUB_STEP_SUMMARY"
+          for f in culprit-runs/*/report.md; do if [ -f "$f" ]; then cat "$f" >> "$GITHUB_STEP_SUMMARY"; fi; done
+      - name: Fail the job if the investigation did not complete
+        if: steps.watch.outputs.status != '0'
+        run: exit 1
