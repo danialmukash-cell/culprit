@@ -78,6 +78,7 @@ def solved_run(tiny_ctx, monkeypatch: pytest.MonkeyPatch):
     tools.run_experiment(bad)
     tools.start_fix()
     tools.write_file("metrics.json", '{"f1": 0.9}')
+    tools.run_experiment("fix")
     tools.write_file("tests/test_guard.py", "def test_guard():\n    assert True\n")
     assert tools.open_pull_request("fix", "body").get("mode") == "local"
     record = tiny_ctx.record

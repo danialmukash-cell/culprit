@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from culprit.models import RunStatus, TraceEvent
+from culprit.models import Recovery, RunStatus, TraceEvent
 from culprit.settings import get_settings
 
 app = typer.Typer(
@@ -53,17 +53,17 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
     d = event.data
     kind = event.kind
     if kind == "thought":
-        console.print(f"[italic dim]{d['text']}[/]")
+        console.print(f"[italic dim]{escape(d['text'])}[/]")
     elif kind == "tool_start":
         if d["tool"] == "IncidentReport":
             console.print("[bold cyan]▶ composing the structured incident report[/]")
             return
         args = ", ".join(f"{k}={_fmt(v)}" for k, v in d.get("input", {}).items())
-        console.print(f"[bold cyan]▶ {d['tool']}[/]([dim]{args}[/])")
+        console.print(f"[bold cyan]▶ {d['tool']}[/]([dim]{escape(args)}[/])")
     elif kind == "tool_end" and (verbose or d.get("status") != "success" or d.get("cancelled")):
         note = d.get("cancelled") or d.get("result_preview", "")
         style = "yellow" if d.get("cancelled") else ("red" if d.get("status") != "success" else "dim")
-        console.print(f"  [{style}]↳ {str(note)[:300]}[/]")
+        console.print(f"  [{style}]↳ {escape(str(note)[:300])}[/]")
     elif kind == "experiment":
         val = d.get("value")
         if d.get("status") == "ok":
@@ -72,7 +72,7 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
                 f"  [green]↳ {d.get('tracked_metric', 'metric')} = {val}[/] [dim]{d['sha'][:7]} {d.get('config')} {d.get('duration_s')}s{cached}[/]"
             )
         else:
-            console.print(f"  [red]↳ experiment failed: {d.get('stderr_tail', '')[:200]}[/]")
+            console.print(f"  [red]↳ experiment failed: {escape(d.get('stderr_tail', '')[:200])}[/]")
     elif kind == "candidates":
         console.print(f"  [dim]↳ {len(d['commits'])} candidate commit(s) in the window[/]")
     elif kind == "edit":
@@ -82,17 +82,18 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
             f"  [{'green' if d.get('passed') else 'red'}]↳ tests {'passed' if d.get('passed') else 'FAILED'}[/]"
         )
     elif kind == "pull_request":
-        console.print(f"  [green]↳ pull request ({d.get('mode')}): {d.get('url') or d.get('error')}[/]")
+        where = escape(str(d.get("url") or d.get("error")))
+        console.print(f"  [green]↳ pull request ({d.get('mode')}): {where}[/]")
     elif kind == "notification":
         console.print(f"  [green]↳ notified {d.get('channel')} via {d.get('mode')}[/]")
     elif kind == "decision":
         console.print(
-            f"[bold]{'✔ approved' if d['decision'] == 'approve' else '✘ rejected'}[/] {d['tool']} {d.get('comment', '')}"
+            f"[bold]{'✔ approved' if d['decision'] == 'approve' else '✘ rejected'}[/] {d['tool']} {escape(d.get('comment', ''))}"
         )
     elif kind == "budget_exhausted":
         console.print(f"[yellow]experiment budget exhausted ({d['spent']}/{d['max']})[/]")
     elif kind == "error":
-        console.print(f"[bold red]error: {d['error']}[/]")
+        console.print(f"[bold red]error: {escape(d['error'])}[/]")
     elif kind == "status":
         console.print(f"[dim]status → {d['status']}[/]")
     elif kind == "report":
@@ -101,18 +102,21 @@ def _render(event: TraceEvent, verbose: bool = False) -> None:
             "n/a" if r.get(k) is None else r[k]
             for k in ("baseline_value", "regressed_value", "recovered_value")
         )
+        compared = Recovery.model_validate(r["recovery"]) if r.get("recovery") else ""
         table = Table.grid(padding=(0, 2))
-        table.add_row(
-            "Metric",
-            f"{r['metric']}: {before} → {after} → fixed {fixed}",
-        )
-        table.add_row("Culprit", f"{r['culprit_commit']} — {r['culprit_subject']}")
-        table.add_row("Root cause", r["root_cause"])
-        table.add_row("Fix", r["fix_summary"])
-        table.add_row("Guard test", str(r.get("guard_test")))
-        table.add_row("Pull request", str(r.get("pull_request")))
+        table.add_row("Metric", f"{r['metric']}: {before} → {after}")
+        table.add_row("With the fix", escape(f"{fixed} {compared}"))
+        culprit = f"{r['culprit_commit']} — {r['culprit_subject']}" if r["culprit_commit"] else "not proven"
+        table.add_row("Culprit", escape(culprit))
+        for reason in r.get("not_proven", []):
+            table.add_row("Not proven", escape(reason))
+        table.add_row("Root cause", escape(r["root_cause"]))
+        table.add_row("Fix", escape(r["fix_summary"]))
+        table.add_row("Guard test", escape(str(r.get("guard_test"))))
+        table.add_row("Pull request", escape(str(r.get("pull_request"))))
         table.add_row("Confidence", r["confidence"])
-        console.print(Panel(table, title=f"Incident report — {r['title']}", border_style="green"))
+        style = "yellow" if r.get("not_proven") else "green"
+        console.print(Panel(table, title=f"Incident report — {escape(r['title'])}", border_style=style))
 
 
 def _fmt(value: Any) -> str:
@@ -130,19 +134,26 @@ def _follow(mgr, run_id: str, after_seq: int, verbose: bool) -> int:
     return last
 
 
-def _ask_decision(pending) -> dict[str, Any]:
+def _ask_decision(pending) -> dict[str, Any] | str:
     for intr in pending:
         reason = intr.reason or {}
         if isinstance(reason, dict) and "question" in reason:
-            console.print(Panel(reason["question"], title="Culprit asks", border_style="yellow"))
-            answer = typer.prompt("Your answer")
-            return {"decision": answer, "comment": answer}
+            console.print(Panel(escape(reason["question"]), title="Culprit asks", border_style="yellow"))
+            return typer.prompt("Your answer")
         summary = reason.get("summary") if isinstance(reason, dict) else str(reason)
         body = ""
         if isinstance(reason, dict):
-            body = str(reason.get("input", {}).get("body", ""))[:1500]
+            given = reason.get("input", {})
+            body = str(given.get("body") or given.get("message") or "")[:1500]
+            if reason.get("measured"):
+                facts = "\n".join(f"- {line}" for line in reason["measured"])
+                body = f"Measured by Culprit:\n{facts}\n\nWritten by the model:\n{body}"
         console.print(
-            Panel(f"[bold]{summary}[/]\n\n{body}", title="Approval required", border_style="yellow")
+            Panel(
+                f"[bold]{escape(str(summary))}[/]\n\n{escape(body)}",
+                title="Approval required",
+                border_style="yellow",
+            )
         )
     approve = typer.confirm("Approve?", default=True)
     comment = "" if approve else typer.prompt("Reason (optional)", default="", show_default=False)
@@ -344,10 +355,10 @@ def _finish(record) -> None:
             f"\n[bold green]✔ completed[/] report: {Path(get_settings().runs_dir) / record.run_id / 'report.md'}"
         )
     elif record.status == RunStatus.FAILED:
-        console.print(f"\n[bold red]✘ failed[/] {record.error}")
+        console.print(f"\n[bold red]✘ failed[/] {escape(record.error or '')}")
         raise typer.Exit(code=1)
     elif record.error:
-        console.print(f"\n[bold red]✘ the answer was not delivered, answer again:[/] {record.error}")
+        console.print(f"\n[bold red]✘ the answer was not delivered, answer again:[/] {escape(record.error)}")
         raise typer.Exit(code=1)
     else:
         console.print(f"\nstatus: {record.status.value}")
@@ -425,7 +436,7 @@ def watch(
         )
         raise typer.Exit(code=3)
     if outcome.get("run_status") == "failed":
-        console.print(f"[red]run failed:[/] {outcome.get('error')}")
+        console.print(f"[red]run failed:[/] {escape(str(outcome.get('error')))}")
         raise typer.Exit(code=1)
     console.print(f"[green]✔ completed[/] see runs/{outcome['run_id']}/report.md")
 
@@ -581,7 +592,7 @@ def runs():
     for col in ("run id", "status", "metric", "culprit", "experiments", "created"):
         table.add_column(col)
     for r in mgr.list_runs():
-        culprit = r.report.culprit_commit if r.report else "-"
+        culprit = (r.report and r.report.culprit_commit) or "-"
         table.add_row(r.run_id, r.status.value, r.metric, culprit, str(len(r.experiments)), r.created_at)
     console.print(table)
 
@@ -592,10 +603,10 @@ def show(run_id: str = typer.Argument(...)):
     mgr = _manager()
     md = mgr.report_markdown(run_id)
     if md:
-        console.print(md)
+        console.print(md, markup=False)
     else:
         record = mgr.get(run_id)
-        console.print(f"run {run_id}: {record.status.value} {record.error or ''}")
+        console.print(f"run {run_id}: {record.status.value} {record.error or ''}", markup=False)
 
 
 @app.command()

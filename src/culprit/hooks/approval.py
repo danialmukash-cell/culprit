@@ -16,6 +16,7 @@ from typing import Any, Iterable
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 
 from culprit.context import InvestigationContext
+from culprit.evidence import measured_lines, pull_request_refusal, team_facts
 
 APPROVAL_INTERRUPT_PREFIX = "culprit-approval:"
 
@@ -47,17 +48,23 @@ class ApprovalHook(HookProvider):
         name = event.tool_use["name"]
         if name not in self.guarded_tools or event.cancel_tool:  # another hook has refused the call already
             return
+        opens_pull_request = name == "open_pull_request"
+        if opens_pull_request and (refusal := pull_request_refusal(self.ctx)):
+            event.cancel_tool = refusal  # nobody is asked about something that the tool would refuse anyway
+            return
         tool_input = event.tool_use.get("input", {})
         if self.auto_approve:
             self.ctx.emit("auto_approved", {"tool": name, "input": tool_input})
             return
 
         summary = self._summarize(name, tool_input)
+        reason = {"tool": name, "input": tool_input, "summary": summary}
+        if opens_pull_request:
+            reason["measured"] = measured_lines(self.ctx)
+        elif name == "notify":  # the tool adds them to the message
+            reason["measured"] = team_facts(self.ctx)
         # Raises InterruptException the first time; returns the human's response when resumed.
-        response = event.interrupt(
-            f"{APPROVAL_INTERRUPT_PREFIX}{name}",
-            reason={"tool": name, "input": tool_input, "summary": summary},
-        )
+        response = event.interrupt(f"{APPROVAL_INTERRUPT_PREFIX}{name}", reason=reason)
         decision, comment = normalize_decision(response)
         self.ctx.record.human_responses.append({"tool": name, "decision": decision, "comment": comment})
         self.ctx.save()

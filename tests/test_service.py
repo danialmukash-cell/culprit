@@ -223,11 +223,11 @@ def test_tool_cap_survives_a_resume_without_counting_the_approved_call_twice(man
     def keeps_reading(messages, tool_specs):
         seen = observed_calls(messages)
         turn = fix_policy(messages, tool_specs)
-        if turn.text == "finished" and len(seen) < 5:
+        if turn.text == "finished" and len(seen) < 7:
             return AssistantTurn(None, [ToolCall("read_file", {"path": f"{len(seen)}.py"})])
         return turn
 
-    manager.settings.max_tool_calls = 3  # start_fix, write_file, open_pull_request
+    manager.settings.max_tool_calls = 5  # exactly what fix_policy needs
     use_policy(monkeypatch, keeps_reading)
     run_id = _paused_run(manager, repo)
     record = manager.respond(run_id, {"decision": "approve"}, background=False)
@@ -238,7 +238,7 @@ def test_tool_cap_survives_a_resume_without_counting_the_approved_call_twice(man
 
 
 def test_nobody_is_asked_to_approve_a_call_beyond_the_cap(manager, repo, monkeypatch):
-    manager.settings.max_tool_calls = 2  # start_fix, write_file
+    manager.settings.max_tool_calls = 4  # one short of open_pull_request
     use_policy(monkeypatch)
     record = manager.start(manager.create_run(repo).run_id, background=False)
     assert record.status == RunStatus.COMPLETED, record.error
@@ -257,8 +257,8 @@ def test_token_usage_is_not_counted_twice(manager, repo, monkeypatch):
     run_id = _paused_run(manager, repo)
     record = manager.respond(run_id, {"decision": "approve"}, background=False)
     assert record.status == RunStatus.COMPLETED, record.error
-    assert record.model_calls == 5
-    assert (record.input_tokens, record.output_tokens) == (500, 50)
+    assert record.model_calls == 7
+    assert (record.input_tokens, record.output_tokens) == (700, 70)
 
 
 # -- approvals -------------------------------------------------------------------------------------------

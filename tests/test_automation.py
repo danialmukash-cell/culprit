@@ -49,6 +49,7 @@ def test_trigger_flow_starts_once_and_contacts_the_human_only_for_approval(
     notifications = Path(offline_settings.runs_dir) / run_id / "notifications.jsonl"
     note = json.loads(notifications.read_text(encoding="utf-8").splitlines()[-1])
     assert "needs your approval" in note["text"] and run_id in note["text"]
+    assert "The fix: `f1`" in note["text"]  # the measurements, not only the title that the model wrote
 
     # The same window is never investigated twice.
     again = check_and_trigger(repo, offline_settings)

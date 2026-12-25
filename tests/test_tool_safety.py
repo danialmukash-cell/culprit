@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from scripted_runs import verify_fix
+
 from culprit import gitutil
 from culprit.adapters.github import GitHubPullRequests
 from culprit.context import InvestigationContext
@@ -127,6 +129,7 @@ def test_run_files_are_utf8_whatever_the_locale(tiny_ctx: InvestigationContext):
     tools.write_file("note.md", text + "\n")
     assert text in tools.edit_file("note.md", text, text + "!")["diff"]
     assert (tiny_ctx.fix_worktree / "note.md").read_bytes() == (text + "!\n").encode()
+    verify_fix(tools)
     pr = tools.open_pull_request("fix " + text, "body " + text)
     assert pr.get("mode") == "local", pr
     assert f"+{text}!" in Path(pr["path"]).read_text(encoding="utf-8")
@@ -174,8 +177,9 @@ def test_edit_file_keeps_the_line_endings(tiny_ctx: InvestigationContext, before
     edit = tools.edit_file("a.py", "y = 2\nz", "y = 20\ny2 = 0\nz")
     assert "-y = 2\n+y = 20\n+y2 = 0\n" in edit["diff"]
     assert (tiny_ctx.fix_worktree / "a.py").read_bytes() == after
+    verify_fix(tools)
     tools.open_pull_request("fix", "body")
-    stat = gitutil.run_git(tiny_ctx.repo, "diff", "--numstat", f"main...{branch}")
+    stat = gitutil.run_git(tiny_ctx.repo, "diff", "--numstat", f"main...{branch}", "--", "a.py")
     assert stat.split() == ["2", "1", "a.py"]
 
 
@@ -198,7 +202,7 @@ def test_pull_request_opens_when_the_default_branch_is_not_main(tiny_ctx: Invest
     assert tools.start_fix()["base"] == "master"
     saved = json.loads((tiny_ctx.run_dir / "run.json").read_text(encoding="utf-8"))
     assert saved["base_branch"] == "master"
-    tools.write_file("fix.py", "x = 1\n")
+    verify_fix(tools)
     pr = tools.open_pull_request("fix", "body")
     assert pr.get("mode") == "local" and pr["base"] == "master", pr
 
@@ -206,7 +210,7 @@ def test_pull_request_opens_when_the_default_branch_is_not_main(tiny_ctx: Invest
 def test_pull_request_reports_the_git_error(tiny_ctx: InvestigationContext):
     tools = InvestigationTools(tiny_ctx)
     tools.start_fix()
-    tools.write_file("fix.py", "x = 1\n")
+    verify_fix(tools)
     # The history of the base branch was replaced while the run waited: nothing in common any more.
     gitutil.run_git(tiny_ctx.repo, "checkout", "-q", "--orphan", "rewritten")
     gitutil.commit_all(tiny_ctx.repo, "start over")
@@ -221,7 +225,7 @@ def test_failed_push_does_not_reveal_the_credentials_of_the_remote(tiny_ctx: Inv
     tiny_ctx.pr_client = GitHubPullRequests(token="unused", repo_slug="acme/model")
     tools = InvestigationTools(tiny_ctx)
     tools.start_fix()
-    tools.write_file("fix.py", "x = 1\n")
+    verify_fix(tools)
     pr = tools.open_pull_request("fix", "body")
     assert pr["mode"] == "failed" and "127.0.0.1:1/model.git" in pr["error"], pr
     with pytest.raises(gitutil.GitError) as caught:  # the command itself is part of the message too
@@ -233,10 +237,11 @@ def test_records_without_a_base_branch_still_load_and_open_a_pull_request(tiny_c
     gitutil.run_git(tiny_ctx.repo, "branch", "-m", "main", "master")
     tools = InvestigationTools(tiny_ctx)
     tools.start_fix()
-    tools.write_file("fix.py", "x = 1\n")
+    verify_fix(tools)
     stored = json.loads((tiny_ctx.run_dir / "run.json").read_text(encoding="utf-8"))
-    stored.pop("base_branch", None)  # written by a version that did not know the field
-    tiny_ctx.record = RunRecord.model_validate_json(json.dumps(stored))
+    for name in ("base_branch", "base_sha", "fix_tree", "fix_head"):  # written before these fields existed
+        stored.pop(name)
+    tools = InvestigationTools(replace(tiny_ctx, record=RunRecord.model_validate_json(json.dumps(stored))))
     assert tools.open_pull_request("fix", "body").get("base") == "master"
 
 

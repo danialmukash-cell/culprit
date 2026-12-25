@@ -47,6 +47,14 @@ class JsonMetricStore:
         self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def is_worse(before: float, after: float, higher_is_better: bool, threshold: float) -> bool:
+    """Did the metric move against the "better" direction by at least ``threshold``, or become NaN/infinite?"""
+    if not math.isfinite(after):
+        return True
+    drop = (before - after) if higher_is_better else (after - before)
+    return drop > 0 and drop >= threshold - 1e-9  # 0.83 - 0.80 is slightly less than 0.03 in floating point
+
+
 def detect_regression(
     runs: list[MetricRun],
     metric: str,
@@ -60,12 +68,6 @@ def detect_regression(
     same config are compared, and a step from whose starting value the newest run is less than
     ``threshold`` away has recovered and is not reported. Returns ``None`` if no regression.
     """
-
-    def is_worse(before: float, after: float) -> bool:
-        if not math.isfinite(after):
-            return True
-        drop = (before - after) if higher_is_better else (after - before)
-        return drop >= threshold - 1e-9  # 0.83 - 0.80 is slightly less than 0.03 in floating point
 
     ok = [r for r in runs if r.status == "success" and metric in r.metrics]
     newest = {r.config: r.metrics[metric] for r in ok}
@@ -83,7 +85,7 @@ def detect_regression(
         if prev is None:
             continue
         before = prev.metrics[metric]
-        if is_worse(before, after) and is_worse(before, newest[cur.config]):
+        if all(is_worse(before, v, higher_is_better, threshold) for v in (after, newest[cur.config])):
             window = RegressionWindow(
                 metric=metric,
                 last_good_run=prev,

@@ -26,12 +26,26 @@ def commit_file(repo: Path, name: str, text: str) -> str:
     return gitutil.commit_all(repo, f"write {name}")
 
 
+# Measures 0.5, and 0.9 once the fix has added guard.py.
+EXPERIMENT = """import json, os, sys
+json.dump({"f1": 0.9 if os.path.exists("guard.py") else 0.5}, open(sys.argv[1], "w"))
+"""
+
+
 def make_repo(path: Path, who: str = "one") -> Path:
     path.mkdir(parents=True)
     gitutil.run_git(path, "init", "-q", "-b", "main")
-    (path / ".culprit.yaml").write_text(f'experiment_command: "echo {who}"\n', encoding="utf-8")
+    (path / ".culprit.yaml").write_text('experiment_command: "python exp.py {out}"\n', encoding="utf-8")
+    (path / "exp.py").write_text(EXPERIMENT, encoding="utf-8")
     commit_file(path, "who.txt", who)
     return path
+
+
+def verify_fix(tools) -> None:
+    """On ``tiny_repo``: a fix that brings f1 from 0.5 to 0.9, measured before and after."""
+    tools.write_file("metrics.json", '{"f1": 0.9}')
+    tools.run_experiment(tools.ctx.record.base_sha)
+    tools.run_experiment("fix")
 
 
 def wants_report(tool_specs) -> bool:
@@ -39,14 +53,18 @@ def wants_report(tool_specs) -> bool:
 
 
 def fix_policy(messages, tool_specs) -> AssistantTurn:
-    """start_fix, write_file, open_pull_request (pauses for approval), then the report."""
+    """Measure, fix, measure again, open_pull_request (pauses for approval), then the report: 5 tool calls."""
     if wants_report(tool_specs):
         return AssistantTurn(None, [ToolCall("IncidentReport", REPORT)])
     done = [call.name for call in observed_calls(messages)]
+    if "run_experiment" not in done:
+        return AssistantTurn(None, [ToolCall("run_experiment", {"ref": "HEAD"})])
     if "start_fix" not in done:
         return AssistantTurn(None, [ToolCall("start_fix", {})])
     if "write_file" not in done:
         return AssistantTurn(None, [ToolCall("write_file", {"path": "guard.py", "content": "y = 2\n"})])
+    if done.count("run_experiment") < 2:
+        return AssistantTurn(None, [ToolCall("run_experiment", {"ref": "fix"})])
     if "open_pull_request" not in done:
         return AssistantTurn(None, [ToolCall("open_pull_request", {"title": "fix: guard", "body": "why"})])
     return AssistantTurn("finished")

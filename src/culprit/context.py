@@ -12,10 +12,19 @@ from typing import Any, Callable
 
 import yaml
 
+from culprit import gitutil
 from culprit.adapters.github import PullRequestClient
-from culprit.adapters.metric_store import MetricStore
+from culprit.adapters.metric_store import MetricStore, detect_regression
 from culprit.adapters.slack import Notifier
-from culprit.models import ProjectConfig, RunRecord, TraceEvent, utcnow_iso
+from culprit.models import (
+    MetricRun,
+    ProjectConfig,
+    RecordedRegression,
+    RegressionWindow,
+    RunRecord,
+    TraceEvent,
+    utcnow_iso,
+)
 from culprit.settings import Settings
 
 EmitFn = Callable[[str, dict[str, Any]], TraceEvent]
@@ -62,6 +71,7 @@ class InvestigationContext:
         if events_path.exists():
             with events_path.open("rb") as fh:
                 self._seq = sum(1 for _ in fh)
+        self._adopt_older_fix()
 
     # -- event log ------------------------------------------------------------------------------
     def emit(self, kind: str, data: dict[str, Any] | None = None) -> TraceEvent:
@@ -100,7 +110,77 @@ class InvestigationContext:
 
     @property
     def fix_worktree(self) -> Path | None:
-        return Path(self.record.fix_worktree) if self.record.fix_worktree else None
+        """The checkout of the fix branch, if it is one: in any other folder git finds the repository around it."""
+        path = Path(self.record.fix_worktree) if self.record.fix_worktree else None
+        return path if path and (path / ".git").exists() else None
+
+    # -- metric history ---------------------------------------------------------------------------
+    def read_history(self) -> tuple[list[MetricRun], RegressionWindow | None]:
+        """The recorded evaluations and the regression that they show, which is kept in the run record."""
+        project = self.project
+        runs = self.metric_store.list_runs(branch=project.main_branch)
+        window = detect_regression(
+            runs, project.metric, project.higher_is_better, project.regression_threshold
+        )
+        if window:
+            self.record.regression = RecordedRegression(
+                last_good_commit=window.last_good_run.commit,
+                first_bad_commit=window.first_bad_run.commit,
+                baseline_value=window.baseline_value,
+                regressed_value=window.regressed_value,
+            )
+            self.save()
+        return runs, window
+
+    # -- the fix ----------------------------------------------------------------------------------
+    def _adopt_older_fix(self) -> None:
+        """Runs of older versions kept the fix only as files in the worktree. Record it, so that it is not lost."""
+        record, wt = self.record, self.fix_worktree
+        if record.fix_tree or not record.fix_branch or wt is None:
+            return
+        record.fix_head = gitutil.run_git(wt, "rev-parse", "HEAD")
+        fork = gitutil.run_git(wt, "merge-base", "HEAD", record.base_branch or "HEAD", check=False)
+        record.base_sha = fork or record.fix_head  # the base branch can have been renamed since
+        gitutil.run_git(wt, "add", "-A")
+        record.fix_tree = gitutil.run_git(wt, "write-tree")
+
+    def fix_branch_moved(self) -> bool:
+        """Did somebody else commit to the fix branch, or move it?"""
+        ref = f"refs/heads/{self.record.fix_branch}"
+        now = gitutil.run_git(self.repo, "rev-parse", "--verify", "--quiet", ref, check=False)
+        return now != self.record.fix_head
+
+    def commit_fix(self, message: str) -> None:
+        """Commit the recorded edits, and nothing else, to the fix branch."""
+        record, wt = self.record, self.fix_worktree
+        if wt is None or record.fix_tree is None:
+            raise gitutil.GitError("the worktree of the fix is gone")
+        if self.fix_branch_moved():
+            raise gitutil.GitError(f"{record.fix_branch} was changed outside this run")
+        if not gitutil.changed_paths(wt, "HEAD", record.fix_tree):
+            return
+        try:
+            record.fix_head = gitutil.commit_tree(wt, record.fix_tree, message)
+            self.save()
+        except gitutil.GitError as exc:
+            if changed := self._adopt_hook_changes():
+                raise gitutil.GitError(
+                    f"a git hook of the repository changed {', '.join(changed)}. The fix now holds the version of "
+                    "the hook: measure it, run the tests, and try again."
+                ) from exc
+            raise
+
+    def _adopt_hook_changes(self) -> list[str]:
+        """Take over what a commit hook made of the fix, for example a formatter. It is not measured yet."""
+        record, wt = self.record, self.fix_worktree
+        assert wt is not None and record.fix_tree is not None
+        # Some hooks stage what they correct, others leave that to the user and fail.
+        for _, path in gitutil.changed_paths(wt, "HEAD", record.fix_tree):
+            if (wt / path).exists():
+                gitutil.run_git(wt, "--literal-pathspecs", "add", "-f", "--", path)
+        before, record.fix_tree = record.fix_tree, gitutil.run_git(wt, "write-tree")
+        self.save()
+        return [path for _, path in gitutil.changed_paths(wt, before, record.fix_tree)]
 
     def metrics_history_path(self) -> Path:
         p = Path(self.project.metrics_history)

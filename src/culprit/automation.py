@@ -161,6 +161,7 @@ def check_and_trigger(
         for intr in record.pending_interrupts:
             reason = intr.reason if isinstance(intr.reason, dict) else {}
             summary = reason.get("summary") or reason.get("question") or intr.name
+            summary = "\n- ".join([summary, *reason.get("measured", [])])
         how = f"culprit resume {record.run_id} --approve   (or --reject --comment '...')"
         if dashboard_url:
             how += f"\nor open {dashboard_url}/?run={record.run_id}"

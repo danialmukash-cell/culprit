@@ -246,9 +246,9 @@ host repository afterwards.
   `-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repos/churn-model`
   gets the run started, and then **every experiment fails silently**:
   `git worktree add ... fatal: could not create directory of '.git/worktrees/<sha>': Permission
-  denied`. ✅ Reproduced — and the run still ended `completed`, with `0` experiments and the **wrong**
-  culprit (`5022740`, the newest commit in the window, "confidence: low"). Ownership, not
-  `safe.directory`, is the fix.
+  denied`. ✅ Reproduced — the run still ends `completed`, with `0` experiments. (That version then blamed
+  the newest commit; now the report says that no commit is proven.) Ownership, not `safe.directory`, is
+  the fix.
 
 Private git URLs: `POST /api/runs` also accepts an `http(s)://`, `git@` or `ssh://` URL, which
 `RunManager._clone` clones into `<runs_dir>/_repos/<name>-<hash of the URL>/`. A later run on the same URL
@@ -687,7 +687,7 @@ verified with `docker volume ls` after `docker compose up`.
         ├── metrics/           raw metric JSON per experiment
         ├── bin/               a `python` script put on PATH for the experiment command (not on Windows)
         ├── fix/               git worktree of the fix branch — kept after completion, on purpose
-        ├── worktrees/         per-commit experiment worktrees — deleted when the run finishes
+        ├── worktrees/         a fresh checkout per experiment and test run — deleted right after it
         ├── report.md/.json    the incident report
         ├── pull_request.md    only when no GITHUB_TOKEN was configured
         └── notifications.jsonl only when no SLACK_WEBHOOK_URL was configured
@@ -778,7 +778,7 @@ The real trace is per run, inside `CULPRIT_RUNS_DIR`:
 | Container is `healthy` but the browser gets an empty reply / connection reset | `CULPRIT_HOST` is `127.0.0.1` *inside* the container (usually a `.env` copied from `.env.example`). Compose pins `0.0.0.0`; with plain `docker run`, drop the `-e CULPRIT_HOST=...`. Current images fail the healthcheck loudly in this case. |
 | Every run fails preflight with a credentials/region error right after adding a `.env` | `.env.example` sets `CULPRIT_MODEL_PROVIDER=bedrock`. Set it back to `scripted`, or supply AWS credentials. |
 | `400 {"detail":"<path> is not a git repository"}` for a repo you mounted | git's dubious-ownership guard: the repo is not owned by the container user. `chown -R 10001:10001` it, or run the container with `-u "$(id -u):$(id -g)"` ([§3](#3-investigating-your-own-repository)). |
-| Run finishes `completed` with `0` experiments and a low-confidence culprit | The container user cannot write the target repo's `.git`: the events show `git worktree add … Permission denied`. Same fix as above — `safe.directory` alone is not enough. |
+| Run finishes `completed` with `0` experiments and "no commit is proven" | The container user cannot write the target repo's `.git`: the events show `git worktree add … Permission denied`. Same fix as above — `safe.directory` alone is not enough. |
 | `PermissionError` on `/data` at startup | Bind-mounted host directory not writable by uid 10001. `chown 10001:10001` it, or run with `-u "$(id -u):$(id -g)"`. |
 | Dashboard loads but a run fails instantly with "no AWS credentials found" | `CULPRIT_MODEL_PROVIDER=bedrock` (the code default) with no credentials in the container. Set `CULPRIT_MODEL_PROVIDER=scripted` or mount credentials. |
 | An in-flight run suddenly shows `failed: the Culprit process exited while this run was executing` | A server was started on the same runs directory while the run was executing (a restart, a second replica, `--workers 2`). One server per runs dir. |

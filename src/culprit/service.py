@@ -12,7 +12,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -30,6 +29,7 @@ from culprit.adapters.slack import select_notifier
 from culprit.agents.investigator import build_agent
 from culprit.agents.prompts import KICKOFF_PROMPT, REPORT_PROMPT
 from culprit.context import InvestigationContext, load_project_config
+from culprit.evidence import opened_pull_request, settle_report
 from culprit.models import (
     IncidentReport,
     PendingInterrupt,
@@ -322,7 +322,7 @@ class RunManager:
                         shutil.rmtree(partial, ignore_errors=True)
                 elif self.active_run_on(dest) is None:
                     self._update_clone(dest, url)
-        except (gitutil.GitError, subprocess.TimeoutExpired) as exc:
+        except gitutil.GitError as exc:
             # A timeout quotes the command, password included.
             raise gitutil.GitError(gitutil.redact(str(exc))) from None
         return dest
@@ -501,6 +501,11 @@ class RunManager:
         tokens_before = (record.input_tokens, record.output_tokens)
         max_turns = max(0, ctx.settings.max_tool_calls) + TURN_MARGIN
         try:
+            if record.regression is None:
+                try:
+                    ctx.read_history()  # what counts as recovered does not depend on whether the model reads it
+                except Exception as exc:  # there is no history, or it is broken: the tool tells the model
+                    log.debug("run %s: no metric history: %s", record.run_id, exc)
             agent = build_agent(ctx)
             result = agent(agent_input, limits={"turns": max_turns})
             self._record_usage(ctx, result, tokens_before)
@@ -560,7 +565,7 @@ class RunManager:
                 raise RuntimeError(
                     f"the model did not return a valid structured IncidentReport ({last_error})"
                 )
-            record.report = report
+            record.report = report = settle_report(ctx, report)
             record.status = RunStatus.COMPLETED
             (ctx.run_dir / "report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
             (ctx.run_dir / "report.md").write_text(render_report_markdown(record), encoding="utf-8")
@@ -598,13 +603,13 @@ class RunManager:
         """Remove detached experiment worktrees (the fix worktree is kept so the branch stays reviewable)."""
         if ctx.record.status not in (RunStatus.COMPLETED, RunStatus.FAILED):
             return
-        fix = ctx.fix_worktree
-        if fix and fix.exists() and ctx.record.pull_request is None:  # nothing has committed the edits yet
-            try:
-                if gitutil.run_git(fix, "status", "--porcelain"):
-                    gitutil.commit_all(fix, "culprit: proposed fix (no pull request)")
-            except (gitutil.GitError, OSError, subprocess.TimeoutExpired) as exc:
-                log.warning("run %s: the proposed fix is not committed: %s", ctx.record.run_id, exc)
+        if ctx.fix_worktree and opened_pull_request(ctx) is None:
+            for _ in range(2):  # a commit hook that corrects the files lets them pass the second time
+                try:
+                    ctx.commit_fix("culprit: proposed fix (no pull request)")
+                    break
+                except (gitutil.GitError, OSError) as exc:
+                    log.warning("run %s: the proposed fix is not committed: %s", ctx.record.run_id, exc)
         if ctx.worktrees_dir.exists():
             for wt in ctx.worktrees_dir.iterdir():
                 gitutil.remove_worktree(ctx.repo, wt)
@@ -638,8 +643,23 @@ def render_report_markdown(record: RunRecord) -> str:
     def shown(value: float | None) -> str:
         return "n/a" if value is None else str(value)
 
-    rows = "\n".join(f"| `{e.ref}` | {shown(e.metric_value)} | {e.verdict} |" for e in report.evidence)
-    pr = report.pull_request or "not opened"
+    rows = "\n".join(
+        f"| `{e.ref}` | {e.config} | {shown(e.metric_value)} | {e.verdict} |" for e in report.evidence
+    )
+    culprit = (
+        f"`{report.culprit_commit}` — {report.culprit_subject}" if report.culprit_commit else "not proven"
+    )
+    gaps = "".join(f"- {reason}\n" for reason in report.not_proven)
+    gaps = f"## Not proven\n\n{gaps}\n" if gaps else ""
+    failed = (record.pull_request or {}).get("error")
+    pr = report.pull_request or ("not opened" + (f": {failed}" if failed else "")).replace("\n", " ")
+    window = record.regression
+    from_history = window and (window.baseline_value, window.regressed_value) == (
+        report.baseline_value,
+        report.regressed_value,
+    )
+    source = " (metric history)" if from_history else ""  # often measured with another config
+    compared = f" {report.recovery}" if report.recovery else ""
     follow = "\n".join(f"- {f}" for f in report.follow_ups) or "- none"
     return f"""# {report.title}
 
@@ -648,22 +668,22 @@ def render_report_markdown(record: RunRecord) -> str:
 | Run | `{record.run_id}` |
 | Repository | `{record.repo_path}` |
 | Metric | `{report.metric}` |
-| Baseline → regressed | **{shown(report.baseline_value)} → {shown(report.regressed_value)}** |
-| Recovered (fix branch) | **{shown(report.recovered_value)}** |
-| Culprit | `{report.culprit_commit}` — {report.culprit_subject} |
+| Baseline → regressed{source} | **{shown(report.baseline_value)} → {shown(report.regressed_value)}** |
+| Recovered (fix branch) | **{shown(report.recovered_value)}**{compared} |
+| Culprit | {culprit} |
 | Confidence | {report.confidence} |
 | Pull request | {pr} |
 | Model | {record.model} |
 | Tool calls / model calls | {record.tool_calls} / {record.model_calls} |
 
-## Root cause
+{gaps}## Root cause
 
 {report.root_cause}
 
 ## Evidence
 
-| ref | {report.metric} | verdict |
-|---|---|---|
+| ref | config | {report.metric} | verdict |
+|---|---|---|---|
 {rows}
 
 ## Fix
@@ -679,6 +699,7 @@ Guard test: {f"`{report.guard_test}`" if report.guard_test else "none"}
 {follow}
 
 ---
+The numbers, verdicts and file list come from the recorded runs; the model wrote the explanations.
 Generated by Culprit at {utcnow_iso()}.
 """
 

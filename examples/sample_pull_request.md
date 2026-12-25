@@ -1,23 +1,34 @@
 # fix(features): restore stable categorical encoding (regression in nightly F1)
 
-`culprit/fix-20260912-084728-44fd` → `main`
+`culprit/fix-20261226-012210-93bc` → `main`
+
+## Measured by Culprit
+
+Taken from the recorded runs, not written by the model.
+
+- The fix: `f1` 0.7027 → 0.8111 with config `smoke` (good commit: 0.8111)
+- Files changed: churn/features.py, tests/test_encoding_consistency.py
+- Tests on this code: passed
+- Commit `ca96c52` (refactor(features): simplify categorical encoding with pandas.factorize): `f1` 0.8111 → 0.7027
+
+## Written by the model
 
 ## Root cause
 
-Commit `937588c` (*refactor(features): simplify categorical encoding with pandas.factorize*) replaced the explicit `CATEGORY_MAPS` with `pd.factorize`, which assigns integer codes by order of first appearance **per dataframe**. Training and evaluation frames therefore received different encodings for `contract`, `plan`, `payment_method` and `region`; nothing crashed, the model just scored garbage features at evaluation time.
+Commit `ca96c52` (*refactor(features): simplify categorical encoding with pandas.factorize*) replaced the explicit `CATEGORY_MAPS` with `pd.factorize`, which assigns integer codes by order of first appearance **per dataframe**. Training and evaluation frames therefore received different encodings for `contract`, `plan`, `payment_method` and `region`; nothing crashed, the model just scored garbage features at evaluation time.
 
 ## Evidence
 
-- Nightly `f1`: **0.8301 → 0.6624** (nightly-2026-09-11 → nightly-2026-09-12).
+- Nightly `f1`: **0.8301 → 0.6624** (nightly-2026-12-24 → nightly-2026-12-25).
 - Bisection with the fast config (good ≈ 0.8111, bad ≈ 0.7027):
 
 | ref | f1 | verdict |
 |---|---|---|
-| `e84a165` | 0.8111 | good |
-| `435ecb6` | 0.7027 | bad |
-| `937588c` | 0.7027 | bad |
-| `eb79561` | 0.8111 | good |
-| `culprit/fix-20260912-084728-44fd` | 0.8111 | fixed |
+| `127af17` | 0.8111 | good |
+| `096a8cc` | 0.7027 | bad |
+| `ca96c52` | 0.7027 | bad |
+| `7747215` | 0.8111 | good |
+| `culprit/fix-20261226-012210-93bc` | 0.8111 | fixed |
 
 ## Fix
 
@@ -28,28 +39,13 @@ Restore stable, explicit category codes shared by training and evaluation (unkno
 `tests/test_encoding_consistency.py` asserts that categorical encoding is independent of row order and of the split.
 
 ---
-*Opened by Culprit after human approval.*
+*Opened by Culprit.*
 
 ---
 
 ## Diff
 
 ```diff
-diff --git a/.culprit-metrics-smoke.json b/.culprit-metrics-smoke.json
-new file mode 100644
-index 0000000..00f0326
---- /dev/null
-+++ b/.culprit-metrics-smoke.json
-@@ -0,0 +1,8 @@
-+{
-+  "f1": 0.8111,
-+  "auc": 0.939,
-+  "accuracy": 0.85,
-+  "n_train": 1500,
-+  "n_test": 500,
-+  "duration_s": 0.04
-+}
-\ No newline at end of file
 diff --git a/churn/features.py b/churn/features.py
 index 7af8ba1..dab776c 100644
 --- a/churn/features.py

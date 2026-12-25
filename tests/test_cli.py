@@ -110,6 +110,122 @@ def test_unusable_nightly_result_is_a_message_not_a_traceback(tiny_repo: Path):
     assert "bad shape [/8, 3] in [/opt/ml/train.py]" in " ".join(result.output.split())
 
 
+TEXT = "make: *** [/build/train.mk:12: train] Error 1"  # Rich reads [/build...] as a closing tag
+
+
+@pytest.mark.parametrize(
+    "kind, data",
+    [
+        ("thought", {"text": TEXT}),
+        ("tool_start", {"tool": "notify", "input": {"message": TEXT}}),
+        ("tool_end", {"status": "error", "result_preview": TEXT}),
+        ("tool_end", {"status": "error", "cancelled": TEXT}),
+        ("experiment", {"status": "failed", "stderr_tail": TEXT}),
+        ("pull_request", {"mode": "failed", "error": TEXT}),
+        ("decision", {"decision": "reject", "tool": "notify", "comment": TEXT}),
+        ("error", {"error": TEXT}),
+        ("report", {"report": {"title": TEXT, "root_cause": "x", "fix_summary": "x"}}),
+        ("report", {"report": {"title": "x", "root_cause": TEXT, "fix_summary": "x"}}),
+        ("report", {"report": {"title": "x", "root_cause": "x", "fix_summary": TEXT}}),
+    ],
+)
+def test_text_from_outside_is_printed_as_it_is(capsys, monkeypatch, kind, data):
+    from rich.console import Console
+
+    from culprit import cli
+    from culprit.models import TraceEvent
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    if kind == "report":
+        rest = {"metric": "f1", "culprit_commit": None, "culprit_subject": None, "confidence": "low"}
+        data = {"report": {**rest, **data["report"]}}
+    cli._render(TraceEvent(seq=1, kind=kind, data=data))
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+@pytest.fixture
+def wide(monkeypatch):
+    """The CLI on a terminal that does not wrap the lines."""
+    from rich.console import Console
+
+    from culprit import cli
+
+    monkeypatch.setattr(cli, "console", Console(width=200))
+    return cli
+
+
+def pending(**reason):
+    from culprit.models import PendingInterrupt
+
+    return [PendingInterrupt(id="1", name="x", reason=reason)]
+
+
+def test_the_approval_question_shows_the_text_that_will_be_published(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "confirm", lambda *a, **k: True)
+    reason = {
+        "tool": "open_pull_request",
+        "summary": "Open pull request: fix: [churn] encoder",
+        "input": {"body": f"`df[cols]` {TEXT}"},
+        "measured": ["Files changed: a[b].py"],
+    }
+    assert wide._ask_decision(pending(**reason))["decision"] == "approve"
+    shown = capsys.readouterr().out
+    for text in ("fix: [churn] encoder", "`df[cols]`", "[/build/train.mk:12: train]", "a[b].py"):
+        assert text in shown
+
+
+def test_the_approval_question_for_a_message_shows_the_whole_message(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "confirm", lambda *a, **k: True)
+    reason = {"tool": "notify", "summary": "Notify #ml", "input": {"message": "long " * 40 + "end"}}
+    wide._ask_decision(pending(**reason, measured=["Pull request: not opened"]))
+    shown = capsys.readouterr().out
+    assert "end" in shown and "Pull request: not opened" in shown
+
+
+def test_an_answer_to_a_question_is_plain_text(wide, capsys, monkeypatch):
+    monkeypatch.setattr(wide.typer, "prompt", lambda *a, **k: "revert it")
+    assert wide._ask_decision(pending(question=TEXT)) == "revert it"
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.AWAITING_HUMAN])
+def test_the_error_of_a_run_is_printed_as_it_is(wide, capsys, status):
+    import typer
+
+    from culprit.models import RunRecord
+
+    with pytest.raises(typer.Exit):
+        wide._finish(RunRecord(run_id="r", repo_path="x", metric="f1", status=status, error=TEXT))
+    assert "[/build/train.mk:12: train]" in capsys.readouterr().out
+
+
+def test_show_prints_the_error_of_a_run_without_a_report(manager, repo):
+    record = manager.create_run(repo)
+    record.status, record.error = RunStatus.FAILED, TEXT
+    manager._write_record(record)
+    result = CliRunner().invoke(app, ["show", record.run_id])
+    assert result.exit_code == 0 and "[/build/train.mk:12: train]" in result.output.replace("\n", " ")
+
+
+def test_the_summary_says_what_the_recovered_value_is_compared_with(wide, capsys):
+    from culprit.models import TraceEvent
+
+    report = {
+        "title": "t", "metric": "f1", "baseline_value": 0.9, "regressed_value": 0.7, "recovered_value": 0.6,
+        "culprit_commit": None, "root_cause": "x", "fix_summary": "x", "confidence": "low",
+        "recovery": {"value": 0.6, "config": "smoke", "without_fix": 0.4, "good": 0.6},
+    }  # fmt: skip
+    wide._render(TraceEvent(seq=1, kind="report", data={"report": report}))
+    assert "0.6 with config `smoke` (0.4 without the fix, 0.6 at the good commit)" in capsys.readouterr().out
+
+
+def test_show_prints_the_report_as_it_is(manager, repo, monkeypatch):
+    monkeypatch.setattr(RunManager, "report_markdown", lambda self, run_id: f"# {TEXT}")
+    result = CliRunner().invoke(app, ["show", "some-run"])
+    assert result.exit_code == 0, result.output
+    assert "[/build/train.mk:12: train]" in result.output
+
+
 def test_output_survives_a_console_that_cannot_encode_it(tmp_path: Path):
     env = {**os.environ, "PYTHONIOENCODING": "ascii:strict", "CULPRIT_MODEL_PROVIDER": "scripted"}
     done = subprocess.run(

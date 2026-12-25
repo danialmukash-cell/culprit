@@ -19,6 +19,8 @@ from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 from culprit.context import InvestigationContext
 
 REPORT_TOOL = "IncidentReport"  # the structured-output tool is never a loop
+# What these return depends on the fix branch: the same call is a new one when the code has changed.
+FIX_BRANCH_TOOLS = {"run_experiment", "run_tests", "open_pull_request"}
 
 
 class LoopGuardHook(HookProvider):
@@ -61,6 +63,8 @@ class LoopGuardHook(HookProvider):
             )
             return
         key = self._fingerprint(name, event.tool_use.get("input", {}))
+        if name in FIX_BRANCH_TOOLS:
+            key += f":{self.ctx.record.fix_tree}"
         self._seen[key] = self._seen.get(key, 0) + 1
         if self._seen[key] > self.max_repeats:
             self.ctx.emit("loop_guard", {"reason": "repeated_call", "tool": name, "repeats": self._seen[key]})

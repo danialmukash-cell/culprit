@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -87,7 +90,7 @@ def test_timeout_kills_the_process_tree(ctx: InvestigationContext):
     assert time.time() - started < 15  # two attempts of 1 s each, not 30 s of orphaned sleep
 
 
-def test_stale_half_created_worktree_is_recreated(ctx: InvestigationContext, demo_repo):
+def test_a_half_created_checkout_of_an_interrupted_run_is_not_used(ctx: InvestigationContext, demo_repo):
     tools = InvestigationTools(ctx)
     sha = demo_repo["commits"][1]["sha"]
     stale = ctx.worktrees_dir / sha[:12]
@@ -95,7 +98,6 @@ def test_stale_half_created_worktree_is_recreated(ctx: InvestigationContext, dem
     (stale / "junk.txt").write_text("left behind by a crash", encoding="utf-8")
     result = tools.run_experiment(sha)
     assert result["status"] == "ok"
-    assert not (stale / "junk.txt").exists()
 
 
 # -- editing and PR guards ---------------------------------------------------------------------------
@@ -239,6 +241,60 @@ def test_dirty_working_tree_is_reported_and_left_alone(demo_repo, offline_settin
     finally:
         readme.write_text(original, encoding="utf-8")
         gitutil.prune_worktrees(repo)
+
+
+def test_deleting_a_checkout_leaves_linked_folders_alone(tiny_repo: Path, tmp_path: Path):
+    """An experiment may link the shared dataset into its checkout; `git worktree remove` empties it on Windows."""
+    shared = tmp_path / "shared"
+    (shared / "sub").mkdir(parents=True)
+    (shared / "sub" / "train.csv").write_text("1,2\n", encoding="utf-8")
+    with gitutil.fresh_checkout(tiny_repo, tmp_path / "wt", "HEAD") as checkout:
+        if os.name == "nt":
+            subprocess.run(f'mklink /J "{checkout / "data"}" "{shared}"', shell=True, check=True)
+        else:
+            (checkout / "data").symlink_to(shared, target_is_directory=True)
+        assert (checkout / "data" / "sub" / "train.csv").exists()
+        read_only = checkout / "weights.bin"
+        read_only.write_text("x", encoding="utf-8")
+        read_only.chmod(0o444)
+    assert (shared / "sub" / "train.csv").exists()
+    assert not checkout.exists()
+    assert checkout.name not in gitutil.run_git(tiny_repo, "worktree", "list")
+
+
+def test_a_locked_checkout_of_an_interrupted_run_can_be_removed(tiny_repo: Path, tmp_path: Path):
+    """git locks a worktree while it creates it, and prune skips locked ones."""
+    dest = tmp_path / "wt" / "half"
+    gitutil.run_git(tiny_repo, "worktree", "add", "--lock", "--detach", str(dest), "HEAD")
+    gitutil.remove_worktree(tiny_repo, dest)
+    assert not dest.exists() and "half" not in gitutil.run_git(tiny_repo, "worktree", "list")
+
+
+def test_a_fix_folder_that_lost_its_repository_is_not_taken_for_one(tiny_ctx, tiny_repo: Path):
+    """Windows keeps the empty folder if a terminal is open in it. git would go up to the user's repository."""
+    ctx = replace(tiny_ctx, run_dir=tiny_repo / "runs" / "tiny")
+    tools = InvestigationTools(ctx)
+    tools.start_fix()
+    tools.write_file("guard.py", "x = 1\n")
+    fix = ctx.fix_worktree
+    gitutil.remove_worktree(tiny_repo, fix)
+    fix.mkdir()
+    (tiny_repo / "mine.txt").write_text("staged by the user", encoding="utf-8")
+    gitutil.run_git(tiny_repo, "add", "mine.txt")
+    before = gitutil.resolve_sha(tiny_repo, "HEAD")
+    ctx.record.status = RunStatus.FAILED
+    RunManager._cleanup_worktrees(ctx)
+    assert "error" in tools.write_file("guard.py", "x = 2\n")
+    assert gitutil.resolve_sha(tiny_repo, "HEAD") == before
+    assert gitutil.run_git(tiny_repo, "diff", "--cached", "--name-only") == "mine.txt"
+    assert tools.start_fix("culprit/again")["already_started"] is False
+    assert (ctx.fix_worktree / ".git").exists()
+
+
+def test_a_slow_git_command_is_a_git_error(tiny_repo: Path):
+    """Not a TimeoutExpired, which means that the experiment took too long."""
+    with pytest.raises(gitutil.GitError, match="timed out"):
+        gitutil.run_git(tiny_repo, "-c", "alias.slow=!sleep 3", "slow", timeout=1)
 
 
 def test_demo_force_refuses_to_delete_non_demo_directories(tmp_path: Path):
