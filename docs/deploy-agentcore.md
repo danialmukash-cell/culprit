@@ -6,9 +6,9 @@ Culprit's `culprit.agentcore_app` module implements the AgentCore Runtime servic
 * `GET /ping` — health
 * port **8080**, container platform **linux/arm64**
 
-The same module runs locally, which is how the contract is exercised in this repository (tests and a
-manual `curl` session with the offline policy). **An actual deployment to AgentCore has not been
-performed.** Exact blocker at the time of writing: the build environment's egress policy denied every
+The tests call its entrypoint with the offline policy and a stub in place of the `bedrock-agentcore`
+SDK, which provides the HTTP server; the same module also runs locally (step 1). **An actual deployment to
+AgentCore has not been performed.** Exact blocker at the time of writing: the build environment's egress policy denied every
 AWS endpoint (STS, Bedrock, AgentCore control plane — see `evidence/aws-access-attempt.md`) and no real
 AWS credentials were available, so `agentcore deploy` / `create_agent_runtime` could not even
 authenticate. The steps below follow the AgentCore CLI (`@aws/agentcore`, v0.29 at the time of writing)
@@ -33,7 +33,7 @@ Payload reference:
 | action | fields | result |
 |---|---|---|
 | `investigate` | `repo` (git URL, path inside the container, or `"demo"`), `metric?`, `task?` | streams timeline events, then the run record (`awaiting_human` or `completed`) |
-| `respond` | `run_id`, `decision` (`approve`/`reject`) + `comment?`, or `answer` for `ask_human` | streams the rest of the run, then the record with the `report` |
+| `respond` | `run_id`, `decision` (exactly `approve` or `reject`) + `comment?`, or `answer` for `ask_human` | streams the rest of the run, then the record with the `report`; without a valid decision or an answer, returns `{"error": ...}` and the run keeps waiting |
 | `status` | `run_id` | the run record |
 | `runs` | — | all runs in this session's storage |
 
