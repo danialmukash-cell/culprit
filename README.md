@@ -5,13 +5,14 @@
 **An ML metric drops. Every test is still green. Culprit finds the commit that did it — by re-running the experiments.**
 
 [![CI](https://github.com/danialmukash-cell/culprit/actions/workflows/ci.yml/badge.svg)](https://github.com/danialmukash-cell/culprit/actions/workflows/ci.yml)
-[![Tests](https://img.shields.io/badge/tests-225%20passing-0ca30c)](docs/validation.md)
+[![Tests](https://img.shields.io/badge/tests-385%20passing-0ca30c)](docs/validation.md)
 [![Python](https://img.shields.io/badge/python-3.10%20|%203.11%20|%203.12-2a78d6?logo=python&logoColor=white)](pyproject.toml)
 [![Strands Agents](https://img.shields.io/badge/agent-Strands%20Agents-232F3E?logo=amazonaws&logoColor=white)](https://strandsagents.com)
 [![Amazon Bedrock](https://img.shields.io/badge/model-Amazon%20Bedrock-FF9900?logo=amazonaws&logoColor=white)](https://aws.amazon.com/bedrock/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Culprit doesn't guess which commit broke your model. It reruns the experiments and proves it.**
+**Culprit doesn't guess which commit broke your model. It reruns the experiments, and names a commit only when the
+measurements single it out.**
 
 </div>
 
@@ -47,12 +48,35 @@ experiments and touching code.
 | 🧠 | **Explains it** | Reads the culprit's diff plus the current code and states the mechanism. |
 | 🔧 | **Fixes and verifies** | Edits code on a fix branch, re-runs the experiment to show the metric recovers, adds a regression test that would have caught the bug, runs the project's suite. |
 | 🙋 | **Asks you once** | Pauses on a Strands *interrupt* — the only question it asks is "open this pull request?". |
-| 🚀 | **Delivers** | Opens the PR, notifies the team channel, and emits a structured incident report. |
+| 🚀 | **Delivers** | Opens the PR, notifies the team channel, and emits a structured incident report. No measured recovery, no PR. |
 
 A run **only counts as a success** when the culprit is bracketed by experiments the agent actually ran, the metric
 recovers on the fix branch when re-measured independently, the project's tests pass, a guard test was added, and the
 pull request was opened. A fabricated report cannot pass. See
 [how that is scored](#does-a-real-model-solve-a-regression-it-has-never-seen).
+
+### What the model cannot talk its way around
+
+These rules are code ([`src/culprit/evidence.py`](src/culprit/evidence.py)), not instructions in a prompt:
+
+- **No pull request without a measured fix.** The final code on the fix branch must have been run, beat the code it
+  started from by at least your `regression_threshold`, be closer to the last good value than to that code, and pass
+  your `test_command`. Otherwise the request is refused before anyone is asked to approve it.
+- **What was measured is what you get.** Every experiment and test run gets a fresh checkout, so nothing that an earlier
+  run left behind can change a result. The pull request holds exactly the files that were measured, plus tests that were
+  added since. If the same code was measured several times, the worst result counts.
+- **No commit is named without a measured drop.** The commit and all its parents must have been run with the same
+  config, the metric must have become worse by at least the threshold, and the commit must lie between the last good and
+  the first bad night. If several commits qualify, or the only one explains less than half of the drop, none is singled
+  out. The report then says so, and why. If the run measured only a later drop than the one in your history, the
+  approval card and the report say that first.
+- **The numbers are not the model's.** The headline, metric values, verdicts, changed files and the PR link in the report
+  come from the recorded runs. The approval card, the pull request and messages to the team show those facts apart from
+  the text the model wrote.
+
+What they do not cover: each commit is normally run once, so a metric that is noisier than the threshold can still
+mislead. The explanation of the cause is the model's own. And a "fix" that changes the evaluation instead of the model
+also moves the number: that is what the review is for.
 
 ## Try it in three commands
 
@@ -94,7 +118,7 @@ and watch it work. It pauses once and asks you to approve the pull request. Next
 
 | | |
 |---|---|
-| **Proof, not correlation** | Every verdict is backed by an experiment the agent ran itself, in an isolated worktree, at that commit. |
+| **Measured, not claimed** | Every verdict is backed by an experiment the agent ran itself, in an isolated worktree, at that commit. Without one, no commit is named and no PR is opened. |
 | **One interruption** | Human approval only for consequential actions (`open_pull_request` by default, configurable). Everything else runs unattended. |
 | **Resume from anywhere** | The Strands session is persisted, so a run paused in the dashboard can be approved from a terminal — or after a restart, from a different process. |
 | **Nobody has to notice first** | `culprit watch` turns a nightly job into the trigger; the human is contacted only when the run pauses. |
@@ -160,7 +184,7 @@ metric: f1
 higher_is_better: true
 regression_threshold: 0.03
 experiment_command: "python -m churn.train --config {config} --out {out}"   # must write a metrics JSON to {out}
-test_command: "python -m pytest -q"
+test_command: "python -m pytest -q"                # both run in a fresh checkout: no files of earlier runs
 metrics_history: "nightly/metrics_history.json"    # your nightly job's metric records
 default_config: smoke
 ```
@@ -214,7 +238,7 @@ could not be submitted does not count).
 
 ### Status — what is verified and what is not
 
-**VERIFIED (executed in this repository, reproducible with `pytest` — 225 tests):** the complete agent loop on the
+**VERIFIED (executed in this repository, reproducible with `pytest` — 385 tests):** the complete agent loop on the
 real Strands `Agent` with the deterministic offline policy — bisection, fix, guard test, approval interrupt,
 cross-process resume, structured report, PR/notification adapters, CLI, dashboard API, the AgentCore entrypoint
 against a stub of its SDK, autonomous trigger, hardening (timeouts, bad refs, loops, dirty trees, provider preflight); both scenarios'
@@ -278,7 +302,7 @@ config/          example .culprit.yaml
 docs/            quickstart, self-hosting, architecture + PlantUML diagrams, validation status, evidence/
 examples/        sample incident report, PR, metric history (from the offline policy), nightly GitHub Actions job
 scripts/         nightly.sh (autonomous trigger demo), demo.sh, screenshots.py (regenerates the shots above)
-tests/           225 tests: golden path with interrupt + resume, both scenarios, evaluator, hardening, automation
+tests/           385 tests: golden path with interrupt + resume, both scenarios, evaluator, hardening, automation
 ```
 
 ## Documentation

@@ -117,7 +117,8 @@ click to card) it stops with an amber card:
 ![Culprit stops for approval before opening the pull request](screenshot-approval.png)
 
 > **One question before Culprit touches anything** — *Open pull request: fix(features): restore stable
-> categorical encoding (regression in nightly F1)* — with the root cause, the bisection table, and the
+> categorical encoding (regression in nightly F1)* — with what Culprit measured (the metric before and after
+> the fix, the changed files, the test run, the commit's own drop), then the text the model wrote, and the
 > buttons **Approve — open the pull request** / **Reject**.
 
 That is the only question Culprit asks. Nothing has been pushed anywhere.
@@ -214,7 +215,7 @@ that your install is sound:
 pytest
 ```
 
-Expect `225 passed` (`224 passed, 1 skipped` on Linux and macOS) after several minutes (the suite really trains scikit-learn models). Each test is capped at 300 s by `pytest-timeout`
+Expect `385 passed` (`384 passed, 1 skipped` on Linux and macOS) after several minutes (the suite really trains scikit-learn models). Each test is capped at 300 s by `pytest-timeout`
 (`pyproject.toml`), so on a loaded box a test can be killed by that cap — that means the machine was
 busy, not that the install is broken; re-run it idle. Do not add `-q`: `pyproject.toml`
 already sets it, and a second `-q` suppresses the summary line so you only get a row of dots.
@@ -235,9 +236,10 @@ you get a bisected commit and an honest refusal, verified (your SHA will differ)
 ```
 Culprit       eac1fd9 — perf(preprocess): single-pass fit_transform, drop redundant feature recomputation
 Root cause    Not determined. The offline scripted policy only knows the churn demo's
-              pandas.factorize bug; it isolated the first bad commit by bisection but cannot
-              explain or fix this repository.
-Fix           No fix attempted (offline policy). Run with a real model provider.
+              pandas.factorize bug; it can bisect, but it cannot explain or fix this
+              repository.
+Fix           No files were changed. No fix attempted (offline policy). Run with a real model
+              provider.
 Guard test    None
 Confidence    low
 ```
